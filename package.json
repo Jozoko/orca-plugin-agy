@@ -1,0 +1,19 @@
+{
+  "name": "orca-plugin-agy",
+  "version": "0.1.0",
+  "description": "Google Antigravity (/swarm) live dashboard, share/branch git worktree bridge, presets, Codex review launcher, and MCP server for Orca.",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Jozoko/orca-plugin-agy.git"
+  },
+  "scripts": {
+    "build:mcp": "node scripts/build-mcp.mjs",
+    "typecheck": "tsc --noEmit",
+    "validate": "orca plugin validate . --json",
+    "test": "orca plugin test . --json",
+    "check": "orca plugin check . --json"
+  }
+}

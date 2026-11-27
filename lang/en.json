@@ -1,0 +1,18 @@
+{
+  "agySwarm": {
+    "title": "AGY Swarm",
+    "subtitle": "Google Antigravity Swarm Bridge",
+    "statusIdle": "Swarm: idle",
+    "scopeWorkspace": "Workspace",
+    "scopeGlobal": "Global Active",
+    "tabOverview": "Overview",
+    "tabBoard": "Board",
+    "tabMembers": "Members & Git",
+    "tabGraph": "Graph",
+    "launchPreset": "Launch Preset",
+    "codexReview": "Codex Review (Astra 6.2 XHigh)",
+    "refresh": "Refresh",
+    "emptyTitle": "No active Antigravity swarm found",
+    "emptyDescription": "Start a /swarm session in Antigravity or launch one of the curated multi-model presets below."
+  }
+}

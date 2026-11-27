@@ -1,0 +1,18 @@
+{
+  "agySwarm": {
+    "title": "AGY Рой",
+    "subtitle": "Мост роя Google Antigravity",
+    "statusIdle": "Рой: ожидание",
+    "scopeWorkspace": "Рабочая область",
+    "scopeGlobal": "Все активные",
+    "tabOverview": "Обзор",
+    "tabBoard": "Доска",
+    "tabMembers": "Агенты и Git",
+    "tabGraph": "Граф",
+    "launchPreset": "Запустить пресет",
+    "codexReview": "Ревью Codex (Astra 6.2 XHigh)",
+    "refresh": "Обновить",
+    "emptyTitle": "Активный рой Antigravity не найден",
+    "emptyDescription": "Запустите /swarm в Antigravity или выберите один из готовых мультимодельных пресетов ниже."
+  }
+}

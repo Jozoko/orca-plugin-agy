@@ -1,0 +1,172 @@
+{
+  "manifestVersion": 2,
+  "id": "agy-swarm",
+  "name": "AGY Swarm Bridge",
+  "version": "0.1.0",
+  "description": "Google Antigravity (/swarm) live dashboard, share/branch git worktree bridge, presets, Codex review launcher, and MCP server for Orca.",
+  "author": {
+    "name": "Jozoko",
+    "url": "https://github.com/Jozoko"
+  },
+  "repository": "https://github.com/Jozoko/orca-plugin-agy",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker/index.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:send" },
+    { "kind": "terminal:read" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "agy-swarm",
+        "title": "AGY Swarm",
+        "icon": {
+          "path": "M12 3L4 7.5v9L12 21l8-4.5v-9L12 3zm0 4.5l4 2.25v4.5L12 16.5l-4-2.25v-4.5L12 7.5z",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "agy-swarm-status",
+        "text": "Swarm: idle",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "Google Antigravity Swarm Bridge",
+        "command": "agy-swarm.openPanel"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" }
+    ],
+    "hooks": [
+      { "event": "agent.launch.before" },
+      { "event": "agent.tool.after" }
+    ],
+    "commands": [
+      {
+        "id": "agy-swarm.openPanel",
+        "title": "AGY Swarm: Refresh & Update Status",
+        "when": "global"
+      },
+      {
+        "id": "agy-swarm.preset.mixedSwarm",
+        "title": "AGY Swarm: Launch Mixed Swarm (Neon XHigh + Carbon High + Reviewers)",
+        "when": "workspace"
+      },
+      {
+        "id": "agy-swarm.preset.codeReview",
+        "title": "AGY Swarm: Launch Architecture & Security Review Swarm",
+        "when": "workspace"
+      },
+      {
+        "id": "agy-swarm.preset.bugHunt",
+        "title": "AGY Swarm: Launch Parallel Bug Investigation Swarm",
+        "when": "workspace"
+      },
+      {
+        "id": "agy-swarm.codexReview",
+        "title": "AGY Swarm: Run External Orca Codex Review (GPT-6.2-Astra XHigh)",
+        "when": "workspace"
+      },
+      {
+        "id": "agy-swarm.auditWorktrees",
+        "title": "AGY Swarm: Audit Worker Share/Branch Worktrees",
+        "when": "workspace"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "agy-swarm.codexReview",
+        "key": "Mod+Alt+Shift+R",
+        "when": "workspace"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "agy_swarm_bridge",
+        "command": "node",
+        "args": ["dist/mcp-server.mjs"]
+      }
+    ],
+    "languagePacks": [
+      {
+        "locale": "en",
+        "displayName": "English",
+        "path": "lang/en.json"
+      },
+      {
+        "locale": "ru",
+        "displayName": "Русский",
+        "path": "lang/ru.json"
+      }
+    ],
+    "settings": [
+      {
+        "key": "autoSendCoordinatorPrompts",
+        "type": "boolean",
+        "title": "Auto-send coordinator prompts",
+        "description": "Automatically press Enter when dispatching prompts from the AGY Swarm panel to the coordinator terminal. When off, prompts are pasted into the terminal and focused for review.",
+        "default": false
+      },
+      {
+        "key": "notificationsLevel",
+        "type": "string",
+        "title": "Notification level",
+        "description": "Controls which AGY Swarm alerts surface as Orca desktop notifications.",
+        "enum": ["critical", "all", "off"],
+        "enumLabels": ["Critical only", "All events", "Off"],
+        "default": "critical"
+      },
+      {
+        "key": "includeAgyFastBootstrap",
+        "type": "boolean",
+        "title": "Include agy-fast worker bootstrap",
+        "description": "Embed agy-fast CLI navigation guidance and disjoint ownership rules into generated swarm preset prompts.",
+        "default": true
+      },
+      {
+        "key": "codexReviewModel",
+        "type": "string",
+        "title": "Codex review model",
+        "description": "Model passed to external Orca Codex review dispatches.",
+        "default": "gpt-6.2-astra"
+      },
+      {
+        "key": "codexReviewEffort",
+        "type": "string",
+        "title": "Codex review reasoning effort",
+        "description": "Reasoning effort passed to external Orca Codex review dispatches.",
+        "enum": ["low", "medium", "high", "xhigh"],
+        "enumLabels": ["Low", "Medium", "High", "XHigh"],
+        "default": "xhigh"
+      },
+      {
+        "key": "customWorkerBootstrap",
+        "type": "string",
+        "title": "Custom worker bootstrap instructions",
+        "description": "Optional additional instructions appended to generated swarm preset prompts and worker briefs.",
+        "multiline": true,
+        "default": ""
+      }
+    ]
+  }
+}
