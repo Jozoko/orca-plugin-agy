@@ -5,6 +5,8 @@
 
 export type MemberStatus = 'working' | 'waiting' | 'stopped' | 'killed';
 
+export type StatusConfidence = 'confirmed' | 'inferred' | 'unknown';
+
 export type WorkspaceMode = 'inherit' | 'share' | 'branch';
 
 export type MemberFailureKind = 'quota' | 'error';
@@ -122,6 +124,8 @@ export interface TranscriptAnalysis {
   size: number;
   steps: number;
   statusFromTranscript: 'working' | 'waiting' | null;
+  conclusive: boolean;
+  unparseableTail: boolean;
   activity: string | null;
   lastStepAt: string | null;
   lastModel: string | null;
@@ -154,6 +158,8 @@ export interface SwarmMember {
   killed: boolean;
   channels: string[];
   status: MemberStatus;
+  statusConfidence: StatusConfidence;
+  canResumeSafely: boolean;
   steps: number;
   postCount: number;
   unreadCount: number;
@@ -290,6 +296,8 @@ export interface SwarmSnapshot {
   boardHeadSeq: number;
   posts: BoardPost[];
   totalPosts: number;
+  totalMessages: number;
+  hasOlderMessages: boolean;
   channels: string[];
   mentionEdges: MentionEdge[];
   plan: SwarmPlan | null;
@@ -305,6 +313,8 @@ export interface MemberTranscriptResult {
   transcriptPath: string;
   exists: boolean;
   status: MemberStatus;
+  statusConfidence: StatusConfidence;
+  canResumeSafely: boolean;
   steps: number;
   activity: string | null;
   failure: MemberFailure | null;
@@ -320,6 +330,8 @@ export interface SwarmStoreOptions {
   stuckThresholdMs?: number;
   maxViewBytes?: number;
   transcriptTailBytes?: number;
+  defaultTailMessages?: number;
+  defaultMaxSnapshotBytes?: number;
 }
 
 export interface ScanSwarmsOptions {
@@ -331,5 +343,7 @@ export interface ScanSwarmsOptions {
 export interface GetSnapshotOptions {
   tailMessages?: number;
   sinceSeq?: number;
+  beforeSeq?: number;
+  maxBytes?: number;
   channel?: string | null;
 }

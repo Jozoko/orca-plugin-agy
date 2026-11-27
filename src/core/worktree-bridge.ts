@@ -6,10 +6,12 @@
  * - Pure `node:child_process` `execFile('git', args, { cwd, windowsHide: true, timeout })`.
  * - Zero shell string interpolation (`shell` is never enabled).
  * - Cross-platform path normalization for AGY `/C:/Users/...` and `file:///...` paths.
+ * - Serialized per-target landings, pre-existing Git sequencer preservation, verified OIDs,
+ *   and fail-closed status & target ancestry verification.
  */
 
 import { execFile } from 'node:child_process'
-import { lstat, open, realpath, stat } from 'node:fs/promises'
+import { lstat, open, readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
 
@@ -18,6 +20,8 @@ export type WorkspaceMode = 'inherit' | 'share' | 'branch'
 export interface WorktreeStatus {
   worktreePath: string
   exists: boolean
+  statusVerified: boolean
+  ancestryVerified: boolean
   branch: string | null
   headSha: string | null
   fullHeadSha: string | null
@@ -86,6 +90,15 @@ export interface LandWorkerWorktreeOptions {
   targetRepoPath: string
   mode: 'merge' | 'cherry-pick'
   memberName?: string
+  allowDetachedTarget?: boolean
+  /** @internal Test hook invoked after inspection under the target lock, before landing. */
+  onAfterInspect?: (inspected: {
+    workerHeadSha: string
+    targetHeadSha: string
+    workerBranch: string | null
+  }) => Promise<void> | void
+  /** @internal Test hook invoked before `--abort` on merge/cherry-pick failure. */
+  onBeforeAbort?: () => Promise<void> | void
 }
 
 export interface LandWorkerWorktreeResult {
@@ -93,6 +106,7 @@ export interface LandWorkerWorktreeResult {
   summary: string
   commitsLanded: number
   error?: string
+  rollbackFailed?: boolean
 }
 
 interface GitExecResult {
@@ -106,8 +120,45 @@ const DEFAULT_GIT_TIMEOUT_MS = 10_000
 const MAX_GIT_BUFFER_BYTES = 16 * 1024 * 1024
 const DEFAULT_DIFF_MAX_CHARS = 32_000
 const AUDIT_CONCURRENCY_LIMIT = 4
-const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
-const HEX_SHA_RE = /^[0-9a-f]{40}$/i
+const EMPTY_TREE_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+const EMPTY_TREE_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'
+const HEX_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+
+const GIT_IN_PROGRESS_MARKERS = [
+  'MERGE_HEAD',
+  'CHERRY_PICK_HEAD',
+  'REBASE_HEAD',
+  'REVERT_HEAD',
+  'BISECT_LOG',
+  'rebase-merge',
+  'rebase-apply',
+  'sequencer',
+] as const
+
+const targetLandingLocks = new Map<string, Promise<void>>()
+
+async function withTargetRepoLock<T>(
+  canonicalTargetKey: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = targetLandingLocks.get(canonicalTargetKey) ?? Promise.resolve()
+  let release!: () => void
+  const current = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const queued = prev.then(() => current)
+  targetLandingLocks.set(canonicalTargetKey, queued)
+
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (targetLandingLocks.get(canonicalTargetKey) === queued) {
+      targetLandingLocks.delete(canonicalTargetKey)
+    }
+  }
+}
 
 /**
  * Normalizes workspace paths emitted by AGY `members.json` and `conversation_metadata.json`.
@@ -151,7 +202,9 @@ export function normalizeWorktreePath(
   if (platform === 'win32') {
     // Strip leading slash before drive letter: /C:/Users/... -> C:/Users/...
     const slashNormalized = p.replace(/\\/g, '/')
-    const stripped = slashNormalized.replace(/^\/([A-Za-z]:\/)/, '$1').replace(/^\/+([A-Za-z]:\/)/, '$1')
+    const stripped = slashNormalized
+      .replace(/^\/([A-Za-z]:\/)/, '$1')
+      .replace(/^\/+([A-Za-z]:\/)/, '$1')
     let winPath = path.win32.normalize(stripped)
     if (/^[a-z]:\\/.test(winPath)) {
       winPath = winPath[0].toUpperCase() + winPath.slice(1)
@@ -176,7 +229,11 @@ function toPosixRepoPath(relPath: string): string {
 function runGit(
   cwd: string,
   args: readonly string[],
-  options?: { readOnly?: boolean; timeoutMs?: number },
+  options?: {
+    readOnly?: boolean
+    timeoutMs?: number
+    extraEnv?: Record<string, string | undefined>
+  },
 ): Promise<GitExecResult> {
   const readOnly = options?.readOnly ?? true
   const timeout = options?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
@@ -184,13 +241,14 @@ function runGit(
     ...process.env,
     GIT_TERMINAL_PROMPT: '0',
     GIT_EDITOR: 'true',
+    ...options?.extraEnv,
   }
   if (readOnly) {
     env.GIT_OPTIONAL_LOCKS = '0'
   }
 
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       'git',
       [...args],
       {
@@ -223,6 +281,7 @@ function runGit(
         })
       },
     )
+    child.stdin?.end()
   })
 }
 
@@ -233,6 +292,18 @@ async function isExistingDirectory(dirPath: string): Promise<boolean> {
   try {
     const info = await stat(dirPath)
     return info.isDirectory()
+  } catch {
+    return false
+  }
+}
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  if (!targetPath) {
+    return false
+  }
+  try {
+    await lstat(targetPath)
+    return true
   } catch {
     return false
   }
@@ -260,6 +331,66 @@ async function pathsReferToSameDirectory(a: string, b: string): Promise<boolean>
   } catch {
     return false
   }
+}
+
+async function resolveGitDir(repoPath: string): Promise<string | null> {
+  const res = await runGit(repoPath, ['rev-parse', '--git-dir'])
+  const raw = res.ok ? res.stdout.trim() : ''
+  if (!raw) {
+    return null
+  }
+  return path.resolve(repoPath, raw)
+}
+
+async function resolveGitCommonObjectsDir(repoPath: string): Promise<string | null> {
+  const res = await runGit(repoPath, ['rev-parse', '--git-common-dir'])
+  const raw = res.ok ? res.stdout.trim() : ''
+  if (!raw) {
+    return null
+  }
+  const commonDir = path.resolve(repoPath, raw)
+  const objectsDir = path.join(commonDir, 'objects')
+  return (await isExistingDirectory(objectsDir)) ? objectsDir : null
+}
+
+function buildAlternateObjectsEnv(
+  objectsDir: string | null,
+): Record<string, string | undefined> | undefined {
+  if (!objectsDir) {
+    return undefined
+  }
+  const existing = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES
+  const combined = existing ? `${existing}${path.delimiter}${objectsDir}` : objectsDir
+  return { GIT_ALTERNATE_OBJECT_DIRECTORIES: combined }
+}
+
+async function detectInProgressGitOperations(gitDir: string): Promise<string[]> {
+  const checks = await Promise.all(
+    GIT_IN_PROGRESS_MARKERS.map(async (marker) => ({
+      marker,
+      present: await pathExists(path.join(gitDir, marker)),
+    })),
+  )
+  return checks.filter((item) => item.present).map((item) => item.marker)
+}
+
+async function resolveEmptyTreeOid(
+  repoPath: string,
+  hintOid?: string | null,
+): Promise<string> {
+  const res = await runGit(repoPath, ['hash-object', '-t', 'tree', '--stdin'])
+  const candidate = res.ok ? res.stdout.trim() : ''
+  if (HEX_OID_RE.test(candidate)) {
+    return candidate
+  }
+  if (hintOid && hintOid.length === 64) {
+    return EMPTY_TREE_SHA256
+  }
+  const fmtRes = await runGit(repoPath, ['rev-parse', '--show-object-format'])
+  if (fmtRes.ok && fmtRes.stdout.trim().toLowerCase() === 'sha256') {
+    return EMPTY_TREE_SHA256
+  }
+  return EMPTY_TREE_SHA1
 }
 
 interface ParsedStatus {
@@ -376,12 +507,24 @@ async function resolveRepoHeadSha(repoPath: string): Promise<string | null> {
   if (!(await isExistingDirectory(repoPath))) {
     return null
   }
-  const res = await runGit(repoPath, ['rev-parse', '--verify', 'HEAD'])
+  const res = await runGit(repoPath, ['rev-parse', '--verify', 'HEAD^{commit}'])
   if (!res.ok) {
     return null
   }
   const sha = res.stdout.trim()
-  return HEX_SHA_RE.test(sha) ? sha : null
+  return HEX_OID_RE.test(sha) ? sha : null
+}
+
+async function readGitStateLines(filePath: string): Promise<string[] | null> {
+  try {
+    const content = await readFile(filePath, 'utf8')
+    return content
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -395,6 +538,8 @@ export async function inspectMemberWorktree(
   const emptyStatus: WorktreeStatus = {
     worktreePath: normalizedPath,
     exists: false,
+    statusVerified: false,
+    ancestryVerified: false,
     branch: null,
     headSha: null,
     fullHeadSha: null,
@@ -415,26 +560,37 @@ export async function inspectMemberWorktree(
   if (!insideRes.ok || insideRes.stdout.trim() !== 'true') {
     return {
       ...emptyStatus,
+      unmergedRisk: true,
       error: (insideRes.stderr || 'Directory is not a valid git worktree').trim(),
     }
   }
 
-  const [branchRes, fullHeadRes, shortHeadRes, statusRes] = await Promise.all([
+  const [gitDir, branchRes, fullHeadRes, shortHeadRes, statusRes] = await Promise.all([
+    resolveGitDir(normalizedPath),
     runGit(normalizedPath, ['symbolic-ref', '--short', '-q', 'HEAD']),
-    runGit(normalizedPath, ['rev-parse', '--verify', 'HEAD']),
+    runGit(normalizedPath, ['rev-parse', '--verify', 'HEAD^{commit}']),
     runGit(normalizedPath, ['rev-parse', '--short', 'HEAD']),
     runGit(normalizedPath, ['status', '--porcelain=v1', '-z', '-uall']),
   ])
 
+  const inProgressOps = gitDir ? await detectInProgressGitOperations(gitDir) : []
   const branch = branchRes.ok && branchRes.stdout.trim().length > 0 ? branchRes.stdout.trim() : null
   const fullHeadCandidate = fullHeadRes.ok ? fullHeadRes.stdout.trim() : ''
-  const fullHeadSha = HEX_SHA_RE.test(fullHeadCandidate) ? fullHeadCandidate : null
+  const fullHeadSha = HEX_OID_RE.test(fullHeadCandidate) ? fullHeadCandidate : null
   const headSha =
     shortHeadRes.ok && shortHeadRes.stdout.trim().length > 0
       ? shortHeadRes.stdout.trim()
       : fullHeadSha
         ? fullHeadSha.slice(0, 7)
         : null
+
+  const statusVerified = statusRes.ok && Boolean(gitDir)
+  const errors: string[] = []
+  if (!statusRes.ok) {
+    errors.push((statusRes.stderr || 'Failed to read git status').trim())
+  } else if (!gitDir) {
+    errors.push('Failed to resolve git directory for worktree')
+  }
 
   const parsedStatus = statusRes.ok
     ? parsePorcelainStatusZ(statusRes.stdout)
@@ -444,86 +600,149 @@ export async function inspectMemberWorktree(
   let mergeBaseSha: string | null = null
   let aheadCount = 0
   let behindCount = 0
+  let ancestryVerified = false
 
-  const effectiveBasePath =
-    baseRepoPath && baseRepoPath.trim().length > 0
-      ? normalizeWorktreePath(baseRepoPath)
-      : await discoverMainWorktreePath(normalizedPath)
+  const explicitBaseProvided = typeof baseRepoPath === 'string' && baseRepoPath.trim().length > 0
+  const effectiveBasePath = explicitBaseProvided
+    ? normalizeWorktreePath(baseRepoPath!)
+    : await discoverMainWorktreePath(normalizedPath)
 
-  if (
-    fullHeadSha &&
+  if (!fullHeadSha) {
+    ancestryVerified = false
+    errors.push((fullHeadRes.stderr || 'Worktree has no valid HEAD commit').trim())
+  } else if (
     effectiveBasePath &&
     !(await pathsReferToSameDirectory(normalizedPath, effectiveBasePath))
   ) {
-    let baseHeadSha = await resolveRepoHeadSha(effectiveBasePath)
-    let mergeBaseRes = baseHeadSha
-      ? await runGit(normalizedPath, ['merge-base', 'HEAD', baseHeadSha])
-      : { ok: false, code: 1, stdout: '', stderr: '' }
+    const baseHeadSha = await resolveRepoHeadSha(effectiveBasePath)
+    if (!baseHeadSha) {
+      ancestryVerified = false
+      errors.push(`Failed to resolve HEAD commit in base repository (${effectiveBasePath})`)
+    } else if (baseHeadSha.length !== fullHeadSha.length) {
+      ancestryVerified = false
+      errors.push('Git object format mismatch between worktree and base repository')
+    } else {
+      // 1. Direct reachability check inside baseRepoPath's own object store (no alternates):
+      //    exit code 0 proves `baseRepoPath`'s HEAD already contains `fullHeadSha`.
+      const [isAncInBaseRes, baseObjectsDir] = await Promise.all([
+        runGit(effectiveBasePath, ['merge-base', '--is-ancestor', fullHeadSha, baseHeadSha]),
+        resolveGitCommonObjectsDir(effectiveBasePath),
+      ])
+      const reachableInBase = isAncInBaseRes.ok
+      const altEnv = buildAlternateObjectsEnv(baseObjectsDir)
 
-    // Fallback for isolated `branch` clones if baseRepoPath moved ahead without fetch:
-    // compare against `@{upstream}` or `origin/HEAD` when available inside the clone.
-    if (!mergeBaseRes.ok) {
-      for (const fallbackRef of ['@{upstream}', 'origin/HEAD']) {
-        const refRes = await runGit(normalizedPath, ['rev-parse', '--verify', fallbackRef])
-        const refSha = refRes.ok ? refRes.stdout.trim() : ''
-        if (HEX_SHA_RE.test(refSha)) {
-          baseHeadSha = refSha
-          mergeBaseRes = await runGit(normalizedPath, ['merge-base', 'HEAD', refSha])
-          if (mergeBaseRes.ok) {
-            break
-          }
-        }
-      }
-    }
-
-    if (baseHeadSha && mergeBaseRes.ok) {
-      const mbCandidate = mergeBaseRes.stdout.trim()
-      if (HEX_SHA_RE.test(mbCandidate)) {
-        mergeBaseSha = mbCandidate
-      }
-
-      const [countsRes, committedDiffRes] = await Promise.all([
-        runGit(normalizedPath, ['rev-list', '--left-right', '--count', `${baseHeadSha}...HEAD`]),
-        mergeBaseSha
-          ? runGit(normalizedPath, ['diff', '--name-only', '-z', mergeBaseSha, 'HEAD'])
-          : Promise.resolve({ ok: false, code: 1, stdout: '', stderr: '' }),
+      // 2. Compute exact merge-base and ahead/behind counts directly against `baseHeadSha`
+      //    (never against the clone's own `@{upstream}` or `origin/HEAD`).
+      const [mergeBaseRes, countsRes] = await Promise.all([
+        runGit(normalizedPath, ['merge-base', fullHeadSha, baseHeadSha], { extraEnv: altEnv }),
+        runGit(
+          normalizedPath,
+          ['rev-list', '--left-right', '--count', `${baseHeadSha}...${fullHeadSha}`, '--'],
+          { extraEnv: altEnv },
+        ),
       ])
 
+      let countsParsed = false
       if (countsRes.ok) {
         const parts = countsRes.stdout.trim().split(/\s+/)
         if (parts.length >= 2) {
           const parsedBehind = Number.parseInt(parts[0], 10)
           const parsedAhead = Number.parseInt(parts[1], 10)
-          if (Number.isFinite(parsedBehind) && parsedBehind >= 0) {
+          if (
+            Number.isFinite(parsedBehind) &&
+            parsedBehind >= 0 &&
+            Number.isFinite(parsedAhead) &&
+            parsedAhead >= 0
+          ) {
             behindCount = parsedBehind
-          }
-          if (Number.isFinite(parsedAhead) && parsedAhead >= 0) {
             aheadCount = parsedAhead
+            countsParsed = true
           }
         }
       }
 
-      if (committedDiffRes.ok) {
-        for (const f of parseNullDelimitedPaths(committedDiffRes.stdout)) {
-          changedFileSet.add(f)
+      if (!countsParsed) {
+        ancestryVerified = false
+        errors.push(
+          (countsRes.stderr || 'Failed to verify commit ancestry against base repository').trim(),
+        )
+      } else if (!reachableInBase && aheadCount === 0) {
+        // Fail-closed: never report 0 ahead / safe to discard if baseRepoPath itself lacks fullHeadSha.
+        ancestryVerified = false
+        errors.push('Worker HEAD commit is not reachable from base repository HEAD')
+      } else {
+        ancestryVerified = true
+      }
+
+      if (mergeBaseRes.ok) {
+        const mbCandidate = mergeBaseRes.stdout.trim()
+        if (HEX_OID_RE.test(mbCandidate)) {
+          mergeBaseSha = mbCandidate
+        }
+      }
+
+      if (mergeBaseSha) {
+        if (mergeBaseSha !== fullHeadSha) {
+          const committedDiffRes = await runGit(
+            normalizedPath,
+            ['diff', '--name-only', '-z', mergeBaseSha, fullHeadSha, '--'],
+            { extraEnv: altEnv },
+          )
+          if (committedDiffRes.ok) {
+            for (const f of parseNullDelimitedPaths(committedDiffRes.stdout)) {
+              changedFileSet.add(f)
+            }
+          } else {
+            ancestryVerified = false
+            errors.push(
+              (committedDiffRes.stderr || 'Failed to list committed worktree changes').trim(),
+            )
+          }
+        }
+      } else if (ancestryVerified && aheadCount > 0) {
+        // Disjoint/orphan history: collect all files in worker HEAD tree so collisions are still caught.
+        const rootFilesRes = await runGit(normalizedPath, [
+          'diff-tree',
+          '--root',
+          '--no-commit-id',
+          '--name-only',
+          '-r',
+          '-z',
+          fullHeadSha,
+          '--',
+        ])
+        if (rootFilesRes.ok) {
+          for (const f of parseNullDelimitedPaths(rootFilesRes.stdout)) {
+            changedFileSet.add(f)
+          }
         }
       }
     }
-  } else if (fullHeadSha) {
+  } else if (!effectiveBasePath) {
+    ancestryVerified = false
+    errors.push('Cannot verify target reachability without baseRepoPath')
+  } else {
+    // `effectiveBasePath` resolved and refers to the same directory as `normalizedPath`.
     mergeBaseSha = fullHeadSha
+    ancestryVerified = true
   }
 
   const changedFiles = [...changedFileSet].sort()
-  const statusError = statusRes.ok ? null : (statusRes.stderr || 'Failed to read git status').trim()
+  const combinedError = errors.length > 0 ? errors.join('; ') : null
   const unmergedRisk =
+    !statusVerified ||
+    !ancestryVerified ||
     parsedStatus.dirtyCount > 0 ||
     parsedStatus.untrackedCount > 0 ||
     aheadCount > 0 ||
-    Boolean(statusError)
+    inProgressOps.length > 0 ||
+    Boolean(combinedError)
 
   return {
     worktreePath: normalizedPath,
     exists: true,
+    statusVerified,
+    ancestryVerified,
     branch,
     headSha,
     fullHeadSha,
@@ -534,7 +753,7 @@ export async function inspectMemberWorktree(
     aheadCount,
     behindCount,
     unmergedRisk,
-    error: statusError,
+    error: combinedError,
   }
 }
 
@@ -677,10 +896,11 @@ export async function auditSwarmWorktrees(
   for (const item of inspected) {
     item.collisions = memberCollisions.get(item.memberName) ?? []
     byMember[item.memberName] = item
-    if (!item.killed && item.error) {
+    const verificationFailed = item.exists && (!item.statusVerified || !item.ancestryVerified)
+    if (!item.killed && (item.error || verificationFailed)) {
       errorMembers.push(item.memberName)
     }
-    if (item.exists && !item.killed && item.unmergedRisk) {
+    if (item.exists && !item.killed && (item.unmergedRisk || verificationFailed)) {
       unmergedMembers.push(item.memberName)
       if (item.donePosted) {
         unmergedDoneMembers.push(item.memberName)
@@ -829,23 +1049,35 @@ export async function getWorktreeDiff(
     }
   }
 
-  const diffBase = status.mergeBaseSha ?? status.fullHeadSha ?? EMPTY_TREE_SHA
+  const diffBase =
+    status.mergeBaseSha ??
+    status.fullHeadSha ??
+    (await resolveEmptyTreeOid(status.worktreePath, status.fullHeadSha))
+
+  const normalizedBase =
+    baseRepoPath && baseRepoPath.trim().length > 0 ? normalizeWorktreePath(baseRepoPath) : null
+  let altEnv: Record<string, string | undefined> | undefined
+  if (
+    normalizedBase &&
+    !(await pathsReferToSameDirectory(status.worktreePath, normalizedBase))
+  ) {
+    const baseHead = await resolveRepoHeadSha(normalizedBase)
+    if (baseHead && (!status.fullHeadSha || baseHead.length === status.fullHeadSha.length)) {
+      altEnv = buildAlternateObjectsEnv(await resolveGitCommonObjectsDir(normalizedBase))
+    }
+  }
+
   const [statRes, diffRes, statusZRes] = await Promise.all([
-    runGit(status.worktreePath, [
-      '--no-pager',
-      'diff',
-      '--no-ext-diff',
-      '--no-color',
-      '--stat',
-      diffBase,
-    ]),
-    runGit(status.worktreePath, [
-      '--no-pager',
-      'diff',
-      '--no-ext-diff',
-      '--no-color',
-      diffBase,
-    ]),
+    runGit(
+      status.worktreePath,
+      ['--no-pager', 'diff', '--no-ext-diff', '--no-color', '--stat', diffBase, '--'],
+      { extraEnv: altEnv },
+    ),
+    runGit(
+      status.worktreePath,
+      ['--no-pager', 'diff', '--no-ext-diff', '--no-color', diffBase, '--'],
+      { extraEnv: altEnv },
+    ),
     runGit(status.worktreePath, ['status', '--porcelain=v1', '-z', '-uall']),
   ])
 
@@ -889,6 +1121,15 @@ export async function getWorktreeDiff(
 
   const { text: truncatedDiff, truncated } = truncateUtf16Safe(combinedDiff, effectiveMaxChars)
 
+  let diffError: string | null = null
+  if (!diffRes.ok) {
+    diffError = (diffRes.stderr || 'Failed to read git diff').trim()
+  } else if (!statusZRes.ok) {
+    diffError = (statusZRes.stderr || 'Failed to read git status').trim()
+  } else if (!status.statusVerified && status.error) {
+    diffError = status.error
+  }
+
   return {
     worktreePath: status.worktreePath,
     exists: true,
@@ -898,7 +1139,7 @@ export async function getWorktreeDiff(
     diff: truncatedDiff,
     truncated: truncated || hitUntrackedOverflow,
     changedFiles: status.changedFiles,
-    error: diffRes.ok ? null : (diffRes.stderr || 'Failed to read git diff').trim(),
+    error: diffError,
   }
 }
 
@@ -924,7 +1165,8 @@ async function resolveFallbackIdentityArgs(repoPath: string): Promise<string[]> 
 
 /**
  * Safely lands commits from a worker's `share` or `branch` worktree into `targetRepoPath`
- * via `git merge --no-edit` or chronological `git cherry-pick`, aborting cleanly on conflict.
+ * via serialized `git merge --no-edit -m ... <verifiedOid>` or chronological `git cherry-pick`,
+ * refusing pre-existing sequencer operations and aborting only operations started by this call.
  */
 export async function landWorkerWorktree(
   options: LandWorkerWorktreeOptions,
@@ -953,165 +1195,556 @@ export async function landWorkerWorktree(
     }
   }
 
-  if (await pathsReferToSameDirectory(normalizedWorktree, normalizedTarget)) {
-    return {
-      ok: true,
-      summary: `Worktree${memberLabel} is already the target repository; nothing to land.`,
-      commitsLanded: 0,
-    }
-  }
-
-  const [workerStatus, targetStatus] = await Promise.all([
-    inspectMemberWorktree(normalizedWorktree, normalizedTarget),
-    inspectMemberWorktree(normalizedTarget, null),
-  ])
-
-  if (!workerStatus.exists || !workerStatus.fullHeadSha) {
-    return {
-      ok: false,
-      summary: `Worker worktree${memberLabel} does not exist or has no commits.`,
-      commitsLanded: 0,
-      error: workerStatus.error ?? `Worktree not found at ${normalizedWorktree}`,
-    }
-  }
-
-  if (!targetStatus.exists || !targetStatus.fullHeadSha) {
+  if (!(await isExistingDirectory(normalizedTarget))) {
     return {
       ok: false,
       summary: 'Target repository does not exist or has no HEAD commit.',
       commitsLanded: 0,
-      error: targetStatus.error ?? `Target repository not valid at ${normalizedTarget}`,
+      error: `Target repository not found at ${normalizedTarget}`,
     }
   }
 
-  if (workerStatus.dirtyCount > 0 || workerStatus.untrackedCount > 0) {
-    const detail = `Worker worktree${memberLabel} has uncommitted changes (${workerStatus.dirtyCount} modified, ${workerStatus.untrackedCount} untracked).`
+  let canonicalTarget: string
+  try {
+    canonicalTarget = await realpath(normalizedTarget)
+  } catch (err) {
     return {
       ok: false,
-      summary: `Refused to land${memberLabel}: worker worktree has dirty uncommitted changes.`,
+      summary: 'Failed to resolve canonical target repository path.',
       commitsLanded: 0,
-      error: detail,
+      error:
+        err instanceof Error
+          ? err.message
+          : `Failed to resolve realpath for ${normalizedTarget}`,
     }
   }
 
-  if (targetStatus.dirtyCount > 0 || targetStatus.untrackedCount > 0) {
-    const detail = `Target repository has dirty local changes (${targetStatus.dirtyCount} modified, ${targetStatus.untrackedCount} untracked).`
-    return {
-      ok: false,
-      summary: 'Refused to land: target repository has dirty local changes.',
-      commitsLanded: 0,
-      error: detail,
-    }
-  }
+  const lockKey =
+    process.platform === 'win32' ? canonicalTarget.toLowerCase() : canonicalTarget
 
-  const workerHead = workerStatus.fullHeadSha
-  const targetHead = targetStatus.fullHeadSha
-
-  // Ensure worker commit objects exist in targetRepoPath (automatic for `share` worktrees;
-  // fetches objects cleanly into FETCH_HEAD for isolated `branch` clones).
-  const hasCommitObj = await runGit(normalizedTarget, ['cat-file', '-e', `${workerHead}^{commit}`])
-  if (!hasCommitObj.ok) {
-    const fetchRes = await runGit(
-      normalizedTarget,
-      ['fetch', '--no-tags', '--', normalizedWorktree, workerHead],
-      { readOnly: false },
-    )
-    if (!fetchRes.ok) {
+  return withTargetRepoLock(lockKey, async (): Promise<LandWorkerWorktreeResult> => {
+    if (await pathsReferToSameDirectory(normalizedWorktree, normalizedTarget)) {
       return {
-        ok: false,
-        summary: `Failed to fetch commits${memberLabel} into target repository.`,
+        ok: true,
+        summary: `Worktree${memberLabel} is already the target repository; nothing to land.`,
         commitsLanded: 0,
-        error: (fetchRes.stderr || fetchRes.stdout || 'git fetch failed').trim(),
       }
     }
-  }
 
-  const revListArgs =
-    mode === 'cherry-pick'
-      ? ['rev-list', '--reverse', '--no-merges', `${targetHead}..${workerHead}`]
-      : ['rev-list', '--reverse', `${targetHead}..${workerHead}`]
-  const revListRes = await runGit(normalizedTarget, revListArgs)
-  if (!revListRes.ok) {
-    return {
-      ok: false,
-      summary: `Failed to compute commits ahead${memberLabel}.`,
-      commitsLanded: 0,
-      error: (revListRes.stderr || revListRes.stdout || 'git rev-list failed').trim(),
+    // 1. Under the target lock, inspect target git-dir BEFORE touching anything so we never
+    //    clobber or `--abort` someone else's in-progress merge/cherry-pick/rebase/bisect.
+    const targetGitDir = await resolveGitDir(normalizedTarget)
+    if (!targetGitDir) {
+      return {
+        ok: false,
+        summary: 'Target repository does not exist or is not a valid Git worktree.',
+        commitsLanded: 0,
+        error: `Target repository is not a valid Git worktree at ${normalizedTarget}`,
+      }
     }
-  }
 
-  const commits = revListRes.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((sha) => HEX_SHA_RE.test(sha))
-
-  if (commits.length === 0) {
-    return {
-      ok: true,
-      summary: `No new commits to land${memberLabel} (already up to date).`,
-      commitsLanded: 0,
+    const preExistingTargetOps = await detectInProgressGitOperations(targetGitDir)
+    if (preExistingTargetOps.length > 0) {
+      return {
+        ok: false,
+        summary: `Refused to land${memberLabel}: target repository already has an in-progress Git operation (${preExistingTargetOps.join(', ')}). Resolve or abort it manually first.`,
+        commitsLanded: 0,
+        error: 'git_operation_in_progress',
+      }
     }
-  }
 
-  const identityArgs = await resolveFallbackIdentityArgs(normalizedTarget)
+    if (!(await isExistingDirectory(normalizedWorktree))) {
+      return {
+        ok: false,
+        summary: `Worker worktree${memberLabel} does not exist or has no commits.`,
+        commitsLanded: 0,
+        error: `Worktree not found at ${normalizedWorktree}`,
+      }
+    }
 
-  if (mode === 'merge') {
-    let mergeRef = workerHead
-    if (workerStatus.branch && !workerStatus.branch.startsWith('-')) {
-      const localBranchRes = await runGit(normalizedTarget, [
-        'rev-parse',
-        '--verify',
-        `refs/heads/${workerStatus.branch}`,
+    const workerGitDir = await resolveGitDir(normalizedWorktree)
+    if (workerGitDir) {
+      const preExistingWorkerOps = await detectInProgressGitOperations(workerGitDir)
+      if (preExistingWorkerOps.length > 0) {
+        return {
+          ok: false,
+          summary: `Refused to land${memberLabel}: worker worktree has an in-progress Git operation (${preExistingWorkerOps.join(', ')}).`,
+          commitsLanded: 0,
+          error: `Worker worktree has an in-progress Git operation (${preExistingWorkerOps.join(', ')}).`,
+        }
+      }
+    }
+
+    // 2. Inspect both source worktree and target repository under the target lock.
+    const [workerStatus, targetStatus] = await Promise.all([
+      inspectMemberWorktree(normalizedWorktree, normalizedTarget),
+      inspectMemberWorktree(normalizedTarget, normalizedTarget),
+    ])
+
+    if (!workerStatus.exists) {
+      return {
+        ok: false,
+        summary: `Worker worktree${memberLabel} does not exist or is not a valid Git worktree.`,
+        commitsLanded: 0,
+        error: workerStatus.error ?? `Worktree not valid at ${normalizedWorktree}`,
+      }
+    }
+
+    if (!targetStatus.exists) {
+      return {
+        ok: false,
+        summary: 'Target repository does not exist or is not a valid Git worktree.',
+        commitsLanded: 0,
+        error: targetStatus.error ?? `Target repository not valid at ${normalizedTarget}`,
+      }
+    }
+
+    // Require verified git status on BOTH operands before checking dirtiness or HEAD!
+    if (!workerStatus.statusVerified) {
+      return {
+        ok: false,
+        summary: `Refused to land${memberLabel}: failed to verify git status of worker worktree.`,
+        commitsLanded: 0,
+        error: workerStatus.error ?? 'Worker worktree git status could not be verified.',
+      }
+    }
+
+    if (!targetStatus.statusVerified) {
+      return {
+        ok: false,
+        summary: 'Refused to land: failed to verify git status of target repository.',
+        commitsLanded: 0,
+        error: targetStatus.error ?? 'Target repository git status could not be verified.',
+      }
+    }
+
+    if (!workerStatus.fullHeadSha) {
+      return {
+        ok: false,
+        summary: `Worker worktree${memberLabel} has no valid HEAD commit.`,
+        commitsLanded: 0,
+        error: workerStatus.error ?? `No HEAD commit found in ${normalizedWorktree}`,
+      }
+    }
+
+    if (!targetStatus.fullHeadSha) {
+      return {
+        ok: false,
+        summary: 'Target repository has no valid HEAD commit (unborn branch).',
+        commitsLanded: 0,
+        error: targetStatus.error ?? `Target repository has no HEAD commit at ${normalizedTarget}`,
+      }
+    }
+
+    if (!targetStatus.branch && options.allowDetachedTarget !== true) {
+      return {
+        ok: false,
+        summary:
+          'Refused to land: target repository HEAD is detached. Check out a named branch first or pass allowDetachedTarget: true.',
+        commitsLanded: 0,
+        error:
+          'Target repository HEAD is detached; check out a named branch before landing (or set allowDetachedTarget: true).',
+      }
+    }
+
+    if (workerStatus.dirtyCount > 0 || workerStatus.untrackedCount > 0) {
+      const detail = `Worker worktree${memberLabel} has uncommitted changes (${workerStatus.dirtyCount} modified, ${workerStatus.untrackedCount} untracked).`
+      return {
+        ok: false,
+        summary: `Refused to land${memberLabel}: worker worktree has dirty uncommitted changes.`,
+        commitsLanded: 0,
+        error: detail,
+      }
+    }
+
+    if (targetStatus.dirtyCount > 0 || targetStatus.untrackedCount > 0) {
+      const detail = `Target repository has dirty local changes (${targetStatus.dirtyCount} modified, ${targetStatus.untrackedCount} untracked).`
+      return {
+        ok: false,
+        summary: 'Refused to land: target repository has dirty local changes.',
+        commitsLanded: 0,
+        error: detail,
+      }
+    }
+
+    const verifiedWorkerHead = workerStatus.fullHeadSha
+    const verifiedTargetHead = targetStatus.fullHeadSha
+
+    if (verifiedWorkerHead.length !== verifiedTargetHead.length) {
+      return {
+        ok: false,
+        summary: `Refused to land${memberLabel}: Git object format mismatch between worker and target repositories.`,
+        commitsLanded: 0,
+        error: 'Git object format mismatch (SHA-1 vs SHA-256).',
+      }
+    }
+
+    if (options.onAfterInspect) {
+      await options.onAfterInspect({
+        workerHeadSha: verifiedWorkerHead,
+        targetHeadSha: verifiedTargetHead,
+        workerBranch: workerStatus.branch,
+      })
+    }
+
+    // 3. Ensure verifiedWorkerHead commit object exists in targetRepoPath.
+    const hasCommitObj = await runGit(normalizedTarget, [
+      'cat-file',
+      '-e',
+      `${verifiedWorkerHead}^{commit}`,
+    ])
+    if (!hasCommitObj.ok) {
+      const fetchRes = await runGit(
+        normalizedTarget,
+        ['fetch', '--no-tags', '--', normalizedWorktree, verifiedWorkerHead],
+        { readOnly: false },
+      )
+      if (!fetchRes.ok) {
+        return {
+          ok: false,
+          summary: `Failed to fetch commits${memberLabel} into target repository.`,
+          commitsLanded: 0,
+          error: (fetchRes.stderr || fetchRes.stdout || 'git fetch failed').trim(),
+        }
+      }
+      const verifyFetchedObj = await runGit(normalizedTarget, [
+        'cat-file',
+        '-e',
+        `${verifiedWorkerHead}^{commit}`,
       ])
-      if (localBranchRes.ok && localBranchRes.stdout.trim() === workerHead) {
-        mergeRef = workerStatus.branch
+      if (!verifyFetchedObj.ok) {
+        return {
+          ok: false,
+          summary: `Fetched commits${memberLabel}, but verified OID ${verifiedWorkerHead.slice(0, 12)} was not found in target repository.`,
+          commitsLanded: 0,
+          error: `Commit ${verifiedWorkerHead} missing after git fetch.`,
+        }
       }
     }
 
-    const mergeRes = await runGit(
+    const alreadyAncestorRes = await runGit(normalizedTarget, [
+      'merge-base',
+      '--is-ancestor',
+      verifiedWorkerHead,
+      verifiedTargetHead,
+    ])
+    if (alreadyAncestorRes.ok) {
+      return {
+        ok: true,
+        summary: `No new commits to land${memberLabel} (already up to date).`,
+        commitsLanded: 0,
+      }
+    }
+
+    // 4. In cherry-pick mode, reject source history containing merge commits instead of
+    //    silently dropping merge commits (and manual conflict resolutions) via `--no-merges`.
+    if (mode === 'cherry-pick') {
+      const mergeBaseRes = await runGit(normalizedTarget, [
+        'merge-base',
+        verifiedTargetHead,
+        verifiedWorkerHead,
+      ])
+      const mergeBaseOid =
+        mergeBaseRes.ok && HEX_OID_RE.test(mergeBaseRes.stdout.trim())
+          ? mergeBaseRes.stdout.trim()
+          : null
+      const mergeRange = mergeBaseOid
+        ? `${mergeBaseOid}..${verifiedWorkerHead}`
+        : `${verifiedTargetHead}..${verifiedWorkerHead}`
+
+      const mergeCountRes = await runGit(normalizedTarget, [
+        'rev-list',
+        '--merges',
+        '--count',
+        mergeRange,
+        '--',
+      ])
+      if (!mergeCountRes.ok) {
+        return {
+          ok: false,
+          summary: `Failed to inspect merge commits${memberLabel} before cherry-pick.`,
+          commitsLanded: 0,
+          error: (mergeCountRes.stderr || mergeCountRes.stdout || 'git rev-list --merges failed').trim(),
+        }
+      }
+      const mergeCommitCount = Number.parseInt(mergeCountRes.stdout.trim(), 10)
+      if (!Number.isFinite(mergeCommitCount) || mergeCommitCount < 0) {
+        return {
+          ok: false,
+          summary: `Failed to parse merge commit count${memberLabel} before cherry-pick.`,
+          commitsLanded: 0,
+          error: `Unexpected git rev-list --merges --count output: "${mergeCountRes.stdout.trim()}"`,
+        }
+      }
+      if (mergeCommitCount > 0) {
+        return {
+          ok: false,
+          summary: `Refused cherry-pick${memberLabel}: source history contains ${mergeCommitCount} merge commit(s). Use mode: "merge" instead to preserve merge commits and conflict resolutions.`,
+          commitsLanded: 0,
+          error: `Source history contains ${mergeCommitCount} merge commit(s) in ${mergeRange}; use mode: "merge" instead of "cherry-pick".`,
+        }
+      }
+    }
+
+    const revListRes = await runGit(normalizedTarget, [
+      'rev-list',
+      '--reverse',
+      `${verifiedTargetHead}..${verifiedWorkerHead}`,
+      '--',
+    ])
+    if (!revListRes.ok) {
+      return {
+        ok: false,
+        summary: `Failed to compute commits ahead${memberLabel}.`,
+        commitsLanded: 0,
+        error: (revListRes.stderr || revListRes.stdout || 'git rev-list failed').trim(),
+      }
+    }
+
+    const commits = revListRes.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((sha) => HEX_OID_RE.test(sha))
+
+    if (commits.length === 0) {
+      return {
+        ok: true,
+        summary: `No new commits to land${memberLabel} (already up to date).`,
+        commitsLanded: 0,
+      }
+    }
+
+    // Re-verify target HEAD and absence of concurrent external sequencer operations right before mutating.
+    const [currentTargetHead, midFlightTargetOps, identityArgs] = await Promise.all([
+      resolveRepoHeadSha(normalizedTarget),
+      detectInProgressGitOperations(targetGitDir),
+      resolveFallbackIdentityArgs(normalizedTarget),
+    ])
+
+    if (midFlightTargetOps.length > 0) {
+      return {
+        ok: false,
+        summary: `Refused to land${memberLabel}: an external Git operation (${midFlightTargetOps.join(', ')}) started on target repository.`,
+        commitsLanded: 0,
+        error: 'git_operation_in_progress',
+      }
+    }
+
+    if (currentTargetHead !== verifiedTargetHead) {
+      return {
+        ok: false,
+        summary: `Refused to land${memberLabel}: target HEAD changed concurrently during inspection.`,
+        commitsLanded: 0,
+        error: `Target HEAD changed from ${verifiedTargetHead.slice(0, 12)} to ${(currentTargetHead ?? 'none').slice(0, 12)} before landing.`,
+      }
+    }
+
+    // 5. Execute landing by immutable verified OID(s) and abort ONLY operations started by this call.
+    if (mode === 'merge') {
+      const shortOid = verifiedWorkerHead.slice(0, 12)
+      const mergeOrigin =
+        memberName && workerStatus.branch
+          ? `${memberName} (${workerStatus.branch} @ ${shortOid})`
+          : memberName
+            ? `${memberName} (${shortOid})`
+            : workerStatus.branch
+              ? `${workerStatus.branch} (${shortOid})`
+              : shortOid
+      const mergeMessage = `Merge swarm worktree ${mergeOrigin}`
+
+      const mergeRes = await runGit(
+        normalizedTarget,
+        [...identityArgs, 'merge', '--no-edit', '-m', mergeMessage, verifiedWorkerHead],
+        { readOnly: false },
+      )
+
+      if (!mergeRes.ok) {
+        const mergeErr = (mergeRes.stderr || mergeRes.stdout || 'git merge conflict').trim()
+        if (options.onBeforeAbort) {
+          await options.onBeforeAbort()
+        }
+
+        const mergeHeadPath = path.join(targetGitDir, 'MERGE_HEAD')
+        const hasMergeHead = await pathExists(mergeHeadPath)
+
+        if (hasMergeHead) {
+          const mergeHeadLines = await readGitStateLines(mergeHeadPath)
+          const ownedByUs =
+            mergeHeadLines !== null &&
+            mergeHeadLines.length === 1 &&
+            mergeHeadLines[0].toLowerCase() === verifiedWorkerHead.toLowerCase()
+
+          if (!ownedByUs) {
+            return {
+              ok: false,
+              commitsLanded: 0,
+              summary: `Refused to abort target repository merge${memberLabel}: MERGE_HEAD belongs to another Git operation.`,
+              error: 'git_operation_in_progress',
+            }
+          }
+
+          const abortRes = await runGit(normalizedTarget, ['merge', '--abort'], {
+            readOnly: false,
+          })
+          const [stillHasMergeHead, headAfterAbort] = await Promise.all([
+            pathExists(mergeHeadPath),
+            resolveRepoHeadSha(normalizedTarget),
+          ])
+          if (!abortRes.ok || stillHasMergeHead || headAfterAbort !== verifiedTargetHead) {
+            const abortErr = (abortRes.stderr || abortRes.stdout || 'git merge --abort failed').trim()
+            return {
+              ok: false,
+              rollbackFailed: true,
+              summary: `Merge conflict landing ${commits.length} commit(s)${memberLabel}; rollback via git merge --abort failed (rollbackFailed: true). Manual recovery required.`,
+              commitsLanded: 0,
+              error: `${mergeErr} | rollbackFailed: true (${abortErr})`,
+            }
+          }
+          return {
+            ok: false,
+            rollbackFailed: false,
+            summary: `Merge conflict landing ${commits.length} commit(s)${memberLabel}; rolled back cleanly via git merge --abort.`,
+            commitsLanded: 0,
+            error: mergeErr,
+          }
+        }
+
+        const headAfterFail = await resolveRepoHeadSha(normalizedTarget)
+        if (headAfterFail !== verifiedTargetHead) {
+          return {
+            ok: false,
+            rollbackFailed: true,
+            summary: `Merge failed landing ${commits.length} commit(s)${memberLabel} and target HEAD changed unexpectedly (rollbackFailed: true).`,
+            commitsLanded: 0,
+            error: `${mergeErr} | rollbackFailed: true (HEAD changed without MERGE_HEAD)`,
+          }
+        }
+
+        return {
+          ok: false,
+          rollbackFailed: false,
+          summary: `Merge failed landing ${commits.length} commit(s)${memberLabel}; target repository was not modified.`,
+          commitsLanded: 0,
+          error: mergeErr,
+        }
+      }
+
+      return {
+        ok: true,
+        summary: `Merged ${commits.length} commit(s)${memberLabel} (${shortOid}).`,
+        commitsLanded: commits.length,
+      }
+    }
+
+    // mode === 'cherry-pick': pick verified commits in chronological (`--reverse`) order via a single
+    // git sequencer invocation so `git cherry-pick --abort` rewinds all picked commits on conflict.
+    const cherryRes = await runGit(
       normalizedTarget,
-      [...identityArgs, 'merge', '--no-edit', mergeRef],
+      [...identityArgs, 'cherry-pick', ...commits],
       { readOnly: false },
     )
 
-    if (!mergeRes.ok) {
-      await runGit(normalizedTarget, ['merge', '--abort'], { readOnly: false })
+    if (!cherryRes.ok) {
+      const cherryErr = (cherryRes.stderr || cherryRes.stdout || 'git cherry-pick conflict').trim()
+      if (options.onBeforeAbort) {
+        await options.onBeforeAbort()
+      }
+
+      const cpHeadPath = path.join(targetGitDir, 'CHERRY_PICK_HEAD')
+      const sequencerPath = path.join(targetGitDir, 'sequencer')
+      const sequencerHeadPath = path.join(sequencerPath, 'head')
+      const [hasCpHead, hasSequencer] = await Promise.all([
+        pathExists(cpHeadPath),
+        pathExists(sequencerPath),
+      ])
+
+      if (hasCpHead || hasSequencer) {
+        const expectedCommitsLower = new Set(commits.map((c) => c.toLowerCase()))
+        const expectedTargetLower = verifiedTargetHead.toLowerCase()
+        const [cpHeadLines, seqHeadLines] = await Promise.all([
+          hasCpHead ? readGitStateLines(cpHeadPath) : Promise.resolve(null),
+          hasSequencer ? readGitStateLines(sequencerHeadPath) : Promise.resolve(null),
+        ])
+        const cpOwned =
+          !hasCpHead ||
+          (cpHeadLines !== null &&
+            cpHeadLines.length === 1 &&
+            expectedCommitsLower.has(cpHeadLines[0].toLowerCase()))
+        const seqOwned =
+          !hasSequencer ||
+          (seqHeadLines !== null &&
+            seqHeadLines.length === 1 &&
+            seqHeadLines[0].toLowerCase() === expectedTargetLower)
+
+        if (!cpOwned || !seqOwned) {
+          return {
+            ok: false,
+            commitsLanded: 0,
+            summary: `Refused to abort target repository cherry-pick${memberLabel}: sequencer state belongs to another Git operation.`,
+            error: 'git_operation_in_progress',
+          }
+        }
+
+        const abortRes = await runGit(normalizedTarget, ['cherry-pick', '--abort'], {
+          readOnly: false,
+        })
+        const [stillHasCpHead, stillHasSequencer, headAfterAbort] = await Promise.all([
+          pathExists(cpHeadPath),
+          pathExists(sequencerPath),
+          resolveRepoHeadSha(normalizedTarget),
+        ])
+        if (
+          !abortRes.ok ||
+          stillHasCpHead ||
+          stillHasSequencer ||
+          headAfterAbort !== verifiedTargetHead
+        ) {
+          const abortErr = (
+            abortRes.stderr ||
+            abortRes.stdout ||
+            'git cherry-pick --abort failed'
+          ).trim()
+          return {
+            ok: false,
+            rollbackFailed: true,
+            summary: `Cherry-pick conflict landing ${commits.length} commit(s)${memberLabel}; rollback via git cherry-pick --abort failed (rollbackFailed: true). Manual recovery required.`,
+            commitsLanded: 0,
+            error: `${cherryErr} | rollbackFailed: true (${abortErr})`,
+          }
+        }
+        return {
+          ok: false,
+          rollbackFailed: false,
+          summary: `Cherry-pick conflict landing ${commits.length} commit(s)${memberLabel}; rolled back cleanly via git cherry-pick --abort.`,
+          commitsLanded: 0,
+          error: cherryErr,
+        }
+      }
+
+      const headAfterFail = await resolveRepoHeadSha(normalizedTarget)
+      if (headAfterFail !== verifiedTargetHead) {
+        return {
+          ok: false,
+          rollbackFailed: true,
+          summary: `Cherry-pick failed landing ${commits.length} commit(s)${memberLabel} and target HEAD changed unexpectedly (rollbackFailed: true).`,
+          commitsLanded: 0,
+          error: `${cherryErr} | rollbackFailed: true (HEAD changed without CHERRY_PICK_HEAD)`,
+        }
+      }
+
       return {
         ok: false,
-        summary: `Merge conflict landing ${commits.length} commit(s)${memberLabel}; rolled back cleanly via git merge --abort.`,
+        rollbackFailed: false,
+        summary: `Cherry-pick failed landing ${commits.length} commit(s)${memberLabel}; target repository was not modified.`,
         commitsLanded: 0,
-        error: (mergeRes.stderr || mergeRes.stdout || 'git merge conflict').trim(),
+        error: cherryErr,
       }
     }
 
     return {
       ok: true,
-      summary: `Merged ${commits.length} commit(s)${memberLabel} (${mergeRef}).`,
+      summary: `Cherry-picked ${commits.length} commit(s)${memberLabel} onto target branch.`,
       commitsLanded: commits.length,
     }
-  }
-
-  // mode === 'cherry-pick': pick commits in chronological (`--reverse`) order via a single
-  // git sequencer invocation so `git cherry-pick --abort` rolls back all picked commits on conflict.
-  const cherryRes = await runGit(
-    normalizedTarget,
-    [...identityArgs, 'cherry-pick', ...commits],
-    { readOnly: false },
-  )
-
-  if (!cherryRes.ok) {
-    await runGit(normalizedTarget, ['cherry-pick', '--abort'], { readOnly: false })
-    return {
-      ok: false,
-      summary: `Cherry-pick conflict landing ${commits.length} commit(s)${memberLabel}; rolled back cleanly via git cherry-pick --abort.`,
-      commitsLanded: 0,
-      error: (cherryRes.stderr || cherryRes.stdout || 'git cherry-pick conflict').trim(),
-    }
-  }
-
-  return {
-    ok: true,
-    summary: `Cherry-picked ${commits.length} commit(s)${memberLabel} onto target branch.`,
-    commitsLanded: commits.length,
-  }
+  })
 }

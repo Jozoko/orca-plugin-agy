@@ -13,11 +13,17 @@ const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = 'agy_swarm_bridge';
 const SERVER_VERSION = '0.1.0';
-const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
+export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05']         ;
+const LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 const MAX_SNAPSHOT_BYTES = 16384;
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+const MAX_DISCARD_BYTES = 64 * 1024 * 1024;
+const BOARD_TAIL_BYTES = 512 * 1024;
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
+const DEFAULT_MAX_CONCURRENT_REQUESTS = 8;
+const DEFAULT_MAX_PENDING_REQUESTS = 64;
 const GIT_TIMEOUT_MS = 10000;
+const GIT_OID_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
 const STUCK_THRESHOLD_MS = 10 * 60 * 1000;
 
                                                                         
@@ -84,6 +90,7 @@ const STUCK_THRESHOLD_MS = 10 * 60 * 1000;
                                
                   
                                  
+                                    
  
 
                                      
@@ -180,6 +187,8 @@ const STUCK_THRESHOLD_MS = 10 * 60 * 1000;
                      
                       
                          
+                          
+                            
                         
                  
  
@@ -269,47 +278,98 @@ const STUCK_THRESHOLD_MS = 10 * 60 * 1000;
 // Path & Platform Helpers (cross-platform, zero hardcoded usernames)
 // ---------------------------------------------------------------------------
 
+const WINDOWS_DRIVE_PREFIX = /^([A-Za-z]):(\/|$)/;
+const LEADING_SLASH_DRIVE = /^\/+([A-Za-z]:(?:\/|$))/;
+const WINDOWS_UNC_PREFIX = /^\/\/[^/]+\/[^/]+/;
+
+function safeDecodeURIComponent(value        )         {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value.replace(/%([0-9A-Fa-f]{2})/g, (match, hex        ) => {
+      try {
+        return decodeURIComponent(`%${hex}`);
+      } catch {
+        return match;
+      }
+    });
+  }
+}
+
 export function fileUriToFsPath(uri        )         {
-  const trimmed = uri.trim();
-  if (!trimmed.toLowerCase().startsWith('file://')) {
+  const trimmed = typeof uri === 'string' ? uri.trim() : '';
+  if (!trimmed) return '';
+  if (!/^file:/i.test(trimmed)) {
     return trimmed;
   }
-  let raw = trimmed.slice('file://'.length);
-  if (raw.toLowerCase().startsWith('localhost/')) {
-    raw = raw.slice('localhost'.length);
-  }
+
   try {
-    raw = decodeURIComponent(raw);
+    const parsed = new URL(trimmed);
+    const decodedPath = safeDecodeURIComponent(parsed.pathname);
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+      return `//${parsed.hostname}${decodedPath}`;
+    }
+    return decodedPath.replace(LEADING_SLASH_DRIVE, '$1');
   } catch {
-    // Keep raw path when percent-encoding is malformed
+    let raw = trimmed.replace(/^file:\/\//i, '');
+    if (raw.toLowerCase().startsWith('localhost/')) {
+      raw = raw.slice('localhost'.length);
+    }
+    const decoded = safeDecodeURIComponent(raw);
+    if (decoded.startsWith('/')) {
+      return decoded.replace(LEADING_SLASH_DRIVE, '$1');
+    }
+    if (/^[A-Za-z]:[\\/]/.test(decoded)) {
+      return decoded;
+    }
+    return `//${decoded}`;
   }
-  if (/^\/[A-Za-z]:[\\/]/.test(raw)) {
-    raw = raw.slice(1);
-  }
-  return raw;
 }
 
 export function normalizeFsPath(rawPath        )         {
-  const trimmed = rawPath.trim();
+  const trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
   if (!trimmed) return '';
-  let p = trimmed.toLowerCase().startsWith('file://') ? fileUriToFsPath(trimmed) : trimmed;
-  // AGY members.json writes Windows worktree paths with a leading slash: /C:/Users/...
-  if (/^\/[A-Za-z]:[\\/]/.test(p)) {
-    p = p.slice(1);
-  }
-  const isWinDrive = /^[A-Za-z]:[\\/]/.test(p);
-  if (process.platform === 'win32' || isWinDrive) {
-    const normalized = path.win32.normalize(p.replace(/\//g, '\\'));
-    if (normalized.length > 3 && normalized.endsWith('\\')) {
-      return normalized.slice(0, -1);
+  const unwrapped = /^file:/i.test(trimmed) ? fileUriToFsPath(trimmed) : trimmed;
+  const isUnc =
+    (unwrapped.startsWith('\\\\') && !unwrapped.startsWith('\\\\\\')) ||
+    (unwrapped.startsWith('//') && !unwrapped.startsWith('///'));
+
+  let slashPath = unwrapped.replace(/\\/g, '/');
+
+  if (isUnc) {
+    const uncBody = slashPath.replace(/^\/+/, '');
+    const parts = uncBody.split('/');
+    const host = parts[0] ?? '';
+    const share = parts[1] ?? '';
+    const rest = parts.slice(2).join('/');
+    if (!host || !share) {
+      const clean = uncBody.replace(/\/+$/, '');
+      return process.platform === 'win32' ? `\\\\${clean.replace(/\//g, '\\')}` : `//${clean}`;
     }
-    return normalized;
+    const normalizedRest = rest ? path.posix.normalize(`/${rest}`) : '';
+    const cleanRest = normalizedRest === '/' ? '' : normalizedRest.replace(/\/+$/, '');
+    const uncFwd = `//${host}/${share}${cleanRest}`;
+    return process.platform === 'win32' ? uncFwd.replace(/\//g, '\\') : uncFwd;
   }
-  const normalized = path.posix.normalize(p.replace(/\\/g, '/'));
-  if (normalized.length > 1 && normalized.endsWith('/')) {
-    return normalized.slice(0, -1);
+
+  // AGY members.json writes Windows worktree paths with a leading slash: /C:/Users/...
+  slashPath = slashPath.replace(LEADING_SLASH_DRIVE, '$1');
+
+  const driveMatch = WINDOWS_DRIVE_PREFIX.exec(slashPath);
+  if (driveMatch) {
+    const driveLetter = driveMatch[1].toUpperCase();
+    const rest = slashPath.slice(2);
+    const normalizedRest = path.posix.normalize(rest.startsWith('/') ? rest : `/${rest}`);
+    const driveFwd =
+      normalizedRest === '/' || normalizedRest === '.'
+        ? `${driveLetter}:/`
+        : `${driveLetter}:${normalizedRest.replace(/\/+$/, '')}`;
+    return process.platform === 'win32' ? driveFwd.replace(/\//g, '\\') : driveFwd;
   }
-  return normalized;
+
+  const normalized = path.posix.normalize(slashPath);
+  if (normalized === '/') return '/';
+  return normalized.replace(/\/+$/, '');
 }
 
 export function toForwardSlashPath(rawPath        )         {
@@ -317,24 +377,69 @@ export function toForwardSlashPath(rawPath        )         {
   return norm.replace(/\\/g, '/');
 }
 
+function isWindowsStyleFwdPath(fwdPath        )          {
+  return WINDOWS_DRIVE_PREFIX.test(fwdPath) || WINDOWS_UNC_PREFIX.test(fwdPath);
+}
+
+function isFilesystemRootFwd(fwdPath        )          {
+  return fwdPath === '/' || /^[A-Za-z]:\/$/.test(fwdPath);
+}
+
 export function normalizeCompareKey(rawPath        )         {
   const fwd = toForwardSlashPath(rawPath);
   if (!fwd) return '';
   const stripped = fwd.length > 1 && !/^[A-Za-z]:\/$/.test(fwd) ? fwd.replace(/\/+$/, '') : fwd;
-  if (process.platform === 'win32' || /^[A-Za-z]:\//.test(stripped)) {
+  if (isWindowsStyleFwdPath(stripped) || process.platform === 'win32') {
     return stripped.toLowerCase();
   }
   return stripped;
 }
 
 export function pathsMatchOrContained(workspacePath        , candidatePath        )          {
-  const a = normalizeCompareKey(workspacePath);
-  const b = normalizeCompareKey(candidatePath);
+  const fwdA = toForwardSlashPath(workspacePath);
+  const fwdB = toForwardSlashPath(candidatePath);
+  if (!fwdA || !fwdB) return false;
+  const winA = isWindowsStyleFwdPath(fwdA);
+  const winB = isWindowsStyleFwdPath(fwdB);
+  if (winA !== winB) return false;
+
+  const a = normalizeCompareKey(fwdA);
+  const b = normalizeCompareKey(fwdB);
   if (!a || !b) return false;
   if (a === b) return true;
-  const aPrefix = a.endsWith('/') ? a : `${a}/`;
-  const bPrefix = b.endsWith('/') ? b : `${b}/`;
-  return b.startsWith(aPrefix) || a.startsWith(bPrefix);
+  const isStrictSub = (parent        , child        )          => {
+    if (isFilesystemRootFwd(parent)) return false;
+    const prefix = parent.endsWith('/') ? parent : `${parent}/`;
+    return child.startsWith(prefix);
+  };
+  return isStrictSub(a, b) || isStrictSub(b, a);
+}
+
+async function isPathWithinRealDir(baseDir        , candidatePath        )                         {
+  try {
+    const realBase = await fs.realpath(baseDir);
+    const realTarget = await fs.realpath(candidatePath);
+    const baseKey = normalizeCompareKey(realBase);
+    const targetKey = normalizeCompareKey(realTarget);
+    if (!baseKey || !targetKey) return null;
+    if (targetKey === baseKey) return realTarget;
+    const prefix = baseKey.endsWith('/') ? baseKey : `${baseKey}/`;
+    return targetKey.startsWith(prefix) ? realTarget : null;
+  } catch {
+    return null;
+  }
+}
+
+async function pathsReferToSameDirectory(a        , b        )                   {
+  const keyA = normalizeCompareKey(a);
+  const keyB = normalizeCompareKey(b);
+  if (keyA && keyB && keyA === keyB) return true;
+  try {
+    const [realA, realB] = await Promise.all([fs.realpath(a), fs.realpath(b)]);
+    return normalizeCompareKey(realA) === normalizeCompareKey(realB);
+  } catch {
+    return false;
+  }
 }
 
 function getEffectiveHomeDir(homeDir         )         {
@@ -432,7 +537,16 @@ async function readJsonSafe   (filePath        )                    {
   }
 }
 
-async function readTailUtf8(filePath        , maxBytes        )                                                                                           {
+                          
+               
+                  
+               
+                          
+                                
+                                      
+ 
+
+async function readTailUtf8(filePath        , maxBytes        )                                 {
   let fh                       = null;
   try {
     fh = await fs.open(filePath, 'r');
@@ -441,15 +555,62 @@ async function readTailUtf8(filePath        , maxBytes        )                 
     const start = size > maxBytes ? size - maxBytes : 0;
     const length = size - start;
     if (length <= 0) {
-      return { text: '', mtimeMs: st.mtimeMs, size, truncatedStart: false };
+      return {
+        text: '',
+        mtimeMs: st.mtimeMs,
+        size,
+        truncatedStart: false,
+        startsAtLineBoundary: true,
+        noNewlineInTruncatedWindow: false
+      };
     }
-    const buf = Buffer.allocUnsafe(length);
-    const { bytesRead } = await fh.read(buf, 0, length, start);
+
+    const hasPrev = start > 0;
+    const readOffset = hasPrev ? start - 1 : 0;
+    const readLength = length + (hasPrev ? 1 : 0);
+    const buf = Buffer.allocUnsafe(readLength);
+    let totalRead = 0;
+    while (totalRead < readLength) {
+      const { bytesRead } = await fh.read(buf, totalRead, readLength - totalRead, readOffset + totalRead);
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
+    }
+
+    const prevByte = hasPrev && totalRead > 0 ? buf[0] : null;
+    const dataBuf = hasPrev ? buf.subarray(1, totalRead) : buf.subarray(0, totalRead);
+    const startsAtLineBoundary = !hasPrev || prevByte === 0x0a;
+
+    if (startsAtLineBoundary) {
+      return {
+        text: dataBuf.toString('utf8'),
+        mtimeMs: st.mtimeMs,
+        size,
+        truncatedStart: hasPrev,
+        startsAtLineBoundary: true,
+        noNewlineInTruncatedWindow: false
+      };
+    }
+
+    // Window started mid-line: discard bytes up to and including the first LF cleanly
+    const firstNl = dataBuf.indexOf(0x0a);
+    if (firstNl === -1) {
+      return {
+        text: '',
+        mtimeMs: st.mtimeMs,
+        size,
+        truncatedStart: true,
+        startsAtLineBoundary: false,
+        noNewlineInTruncatedWindow: true
+      };
+    }
+
     return {
-      text: buf.subarray(0, bytesRead).toString('utf8'),
+      text: dataBuf.subarray(firstNl + 1).toString('utf8'),
       mtimeMs: st.mtimeMs,
       size,
-      truncatedStart: start > 0
+      truncatedStart: true,
+      startsAtLineBoundary: false,
+      noNewlineInTruncatedWindow: false
     };
   } catch {
     return null;
@@ -555,31 +716,50 @@ function isStallMessage(text        )          {
   return /^\s*(?:@[a-zA-Z0-9_.-]+\s+)*\[stall\](?:\s|$|:)/i.test(text);
 }
 
-function isSafePathSegment(segment        )          {
+export function isSafePathSegment(segment        )          {
   return Boolean(segment) && segment !== '.' && segment !== '..' && /^[a-zA-Z0-9._-]+$/.test(segment);
 }
 
-async function readBoardPosts(boardPath        )           
-                     
-                  
-                     
-                  
-   {
-  let raw = '';
-  let mtimeMs = 0;
-  try {
-    const st = await fs.stat(boardPath);
-    mtimeMs = st.mtimeMs;
-    raw = await fs.readFile(boardPath, 'utf8');
-  } catch {
-    return { posts: [], headSeq: 0, channels: ['main'], mtimeMs: 0 };
+function validateSwarmIdInput(raw        ) 
+                                                       
+                                 {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Invalid swarmId: empty identifier' };
   }
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0') || trimmed.includes('..')) {
+    return { ok: false, error: `Invalid swarmId "${trimmed}": path-like identifiers are not allowed` };
+  }
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx !== -1) {
+    // Reject multiple colons or Windows drive-letter style like "C:"
+    if (trimmed.indexOf(':', colonIdx + 1) !== -1) {
+      return { ok: false, error: `Invalid swarmId "${trimmed}": unsafe identifier format` };
+    }
+    const appPart = trimmed.slice(0, colonIdx);
+    const idPart = trimmed.slice(colonIdx + 1);
+    if (appPart.length <= 1 || !isSafePathSegment(appPart) || !isSafePathSegment(idPart)) {
+      return { ok: false, error: `Invalid swarmId "${trimmed}": unsafe composite identifier` };
+    }
+    return { ok: true, appDirFilter: appPart, idPart };
+  }
+  if (!isSafePathSegment(trimmed)) {
+    return { ok: false, error: `Invalid swarmId "${trimmed}": unsafe characters in identifier` };
+  }
+  return { ok: true, idPart: trimmed };
+}
 
-  const posts              = [];
-  const channelSet = new Set        (['main']);
-  let headSeq = 0;
-
-  const lines = raw.split(/\r?\n/);
+function parseBoardLines(
+  lines                   ,
+  state   
+                       
+                                    
+                            
+                    
+                   
+   ,
+  sinceSeq         
+)       {
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -591,15 +771,18 @@ async function readBoardPosts(boardPath        )
     } catch {
       continue;
     }
-    const seq = typeof obj.seq === 'number' && Number.isFinite(obj.seq) ? obj.seq : posts.length + 1;
+    const hasExplicitSeq = typeof obj.seq === 'number' && Number.isFinite(obj.seq);
+    const seq = hasExplicitSeq ? obj.seq           : state.headSeq + 1;
     const agent = typeof obj.agent === 'string' ? obj.agent : 'unknown';
     const text = typeof obj.text === 'string' ? obj.text : '';
     const time = typeof obj.time === 'string' ? obj.time : '';
     const kind = typeof obj.kind === 'string' ? obj.kind : '';
     const channel = normalizeChannelName(obj.channel);
-    channelSet.add(channel);
-    if (seq > headSeq) headSeq = seq;
-    posts.push({
+    state.channelSet.add(channel);
+    if (seq > state.headSeq) state.headSeq = seq;
+    if (seq < state.minSeq) state.minSeq = seq;
+
+    const post            = {
       seq,
       agent,
       text,
@@ -608,21 +791,218 @@ async function readBoardPosts(boardPath        )
       mentions: extractMentions(text),
       done: kind !== 'brief' && isDoneMessage(text),
       stall: kind !== 'brief' && isStallMessage(text)
-    });
+    };
+
+    if (hasExplicitSeq) {
+      const existingIdx = state.seqToIndex.get(seq);
+      if (existingIdx !== undefined) {
+        // Duplicate seq: replace in place and continue reading subsequent rows
+        state.posts[existingIdx] = post;
+        continue;
+      }
+      state.seqToIndex.set(seq, state.posts.length);
+    }
+    state.posts.push(post);
+  }
+}
+
+async function readBoardPostsStreaming(
+  boardPath        ,
+  mtimeMs        ,
+  sinceSeq        
+)           
+                     
+                  
+                     
+                  
+                         
+   {
+  const MAX_KEPT_POSTS = 2000;
+  const posts              = [];
+  const seqToIndex = new Map                ();
+  const channelSet = new Set        (['main']);
+  let headSeq = 0;
+
+  const processLine = (line        )       => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let obj                         ;
+    try {
+      const parsed          = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      obj = parsed                           ;
+    } catch {
+      return;
+    }
+    const hasExplicitSeq = typeof obj.seq === 'number' && Number.isFinite(obj.seq);
+    const seq = hasExplicitSeq ? (obj.seq          ) : headSeq + 1;
+    const agent = typeof obj.agent === 'string' ? obj.agent : 'unknown';
+    const text = typeof obj.text === 'string' ? obj.text : '';
+    const time = typeof obj.time === 'string' ? obj.time : '';
+    const kind = typeof obj.kind === 'string' ? obj.kind : '';
+    const channel = normalizeChannelName(obj.channel);
+    channelSet.add(channel);
+    if (seq > headSeq) headSeq = seq;
+
+    if (seq <= sinceSeq && !(kind !== 'brief' && (isDoneMessage(text) || isStallMessage(text)))) {
+      return;
+    }
+    const post            = {
+      seq,
+      agent,
+      text: seq > sinceSeq ? text : truncateText(text, 200),
+      time,
+      channel,
+      mentions: seq > sinceSeq ? extractMentions(text) : [],
+      done: kind !== 'brief' && isDoneMessage(text),
+      stall: kind !== 'brief' && isStallMessage(text)
+    };
+    if (hasExplicitSeq) {
+      const existingIdx = seqToIndex.get(seq);
+      if (existingIdx !== undefined) {
+        posts[existingIdx] = post;
+        return;
+      }
+      seqToIndex.set(seq, posts.length);
+    }
+    posts.push(post);
+    if (posts.length > MAX_KEPT_POSTS * 2) {
+      const dropped = posts.splice(0, posts.length - MAX_KEPT_POSTS);
+      if (dropped.length > 0) {
+        seqToIndex.clear();
+        for (let i = 0; i < posts.length; i++) {
+          seqToIndex.set(posts[i].seq, i);
+        }
+      }
+    }
+  };
+
+  let fh                       = null;
+  try {
+    fh = await fs.open(boardPath, 'r');
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    const decoder = new TextDecoder('utf-8');
+    let leftover = '';
+    let position = 0;
+    while (true) {
+      const { bytesRead } = await fh.read(chunkBuf, 0, chunkBuf.length, position);
+      if (bytesRead <= 0) break;
+      position += bytesRead;
+      const decoded = decoder.decode(chunkBuf.subarray(0, bytesRead), { stream: true });
+      const combined = leftover + decoded;
+      const parts = combined.split(/\r?\n/);
+      leftover = parts.pop() ?? '';
+      for (const p of parts) {
+        processLine(p);
+      }
+    }
+    const tail = leftover + decoder.decode();
+    if (tail) {
+      for (const p of tail.split(/\r?\n/)) {
+        processLine(p);
+      }
+    }
+  } finally {
+    if (fh) {
+      try {
+        await fh.close();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   return {
     posts,
     headSeq,
     channels: Array.from(channelSet),
-    mtimeMs
+    mtimeMs,
+    truncatedRead: false
   };
 }
 
-function truncateText(text        , maxChars        )         {
+async function readBoardPosts(
+  boardPath        ,
+  options                                               
+)           
+                     
+                  
+                     
+                  
+                         
+   {
+  const maxBytes = options?.maxTailBytes ?? BOARD_TAIL_BYTES;
+  const tail = await readTailUtf8(boardPath, maxBytes);
+  if (!tail) {
+    return { posts: [], headSeq: 0, channels: ['main'], mtimeMs: 0, truncatedRead: false };
+  }
+
+  const state = {
+    posts: []               ,
+    seqToIndex: new Map                (),
+    channelSet: new Set        (['main']),
+    headSeq: 0,
+    minSeq: Number.POSITIVE_INFINITY
+  };
+
+  parseBoardLines(tail.text.split(/\r?\n/), state, options?.sinceSeq);
+
+  // If sinceSeq was explicitly requested and the bounded tail started after sinceSeq,
+  // stream the file line-by-line without loading the entire file into memory.
+  if (
+    options?.sinceSeq !== undefined &&
+    tail.truncatedStart &&
+    (state.posts.length === 0 || state.minSeq > options.sinceSeq)
+  ) {
+    try {
+      return await readBoardPostsStreaming(boardPath, tail.mtimeMs, options.sinceSeq);
+    } catch {
+      // Fall back to bounded tail result
+    }
+  }
+
+  return {
+    posts: state.posts,
+    headSeq: state.headSeq,
+    channels: Array.from(state.channelSet),
+    mtimeMs: tail.mtimeMs,
+    truncatedRead: tail.truncatedStart
+  };
+}
+
+function sliceUtf16Safe(text        , maxCodeUnits        )         {
+  if (maxCodeUnits <= 0) return '';
+  if (text.length <= maxCodeUnits) return text;
+  let end = maxCodeUnits;
+  // Never end on a lone high surrogate (UTF-16 surrogate pair boundary)
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+export function truncateText(text        , maxChars        )         {
+  if (maxChars <= 0) return '';
   if (text.length <= maxChars) return text;
-  if (maxChars <= 3) return text.slice(0, Math.max(0, maxChars));
-  return `${text.slice(0, maxChars - 3)}...`;
+  if (maxChars <= 3) return sliceUtf16Safe(text, maxChars);
+  return `${sliceUtf16Safe(text, maxChars - 3)}...`;
+}
+
+export function truncateUtf8Bytes(text        , maxBytes        )         {
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const suffix = maxBytes > 3 ? '...' : '';
+  const budget = maxBytes - Buffer.byteLength(suffix, 'utf8');
+  let out = '';
+  let used = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (used + chBytes > budget) break;
+    out += ch;
+    used += chBytes;
+  }
+  return `${out}${suffix}`;
 }
 
 function isQuotaErrorText(text        )          {
@@ -672,15 +1052,29 @@ async function analyzeMemberTranscript(
     };
   }
 
+  const brainDir = path.join(appDir, 'brain');
   const transcriptPath = path.join(
-    appDir,
-    'brain',
+    brainDir,
     conversationId,
     '.system_generated',
     'logs',
     'transcript.jsonl'
   );
-  const tail = await readTailUtf8(transcriptPath, TRANSCRIPT_TAIL_BYTES);
+  const safeTranscriptPath = await isPathWithinRealDir(brainDir, transcriptPath);
+  if (!safeTranscriptPath) {
+    return {
+      exists: false,
+      status: null,
+      stepsCount: 0,
+      activity: '',
+      failure: null,
+      lastUpdatedAt: null,
+      mtimeMs: 0,
+      steps: []
+    };
+  }
+
+  const tail = await readTailUtf8(safeTranscriptPath, TRANSCRIPT_TAIL_BYTES);
   if (!tail) {
     return {
       exists: false,
@@ -694,23 +1088,27 @@ async function analyzeMemberTranscript(
     };
   }
 
+  // readTailUtf8 already checked prevByte === 0x0a and trimmed any mid-line prefix cleanly
   const rawLines = tail.text.split(/\r?\n/);
-  const startIdx = tail.truncatedStart ? 1 : 0;
   const parsedEntries                            = [];
-  for (let i = startIdx; i < rawLines.length; i++) {
+  let lastNonEmptyUnparseable = false;
+  for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i].trim();
     if (!line) continue;
     try {
       const obj          = JSON.parse(line);
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
         parsedEntries.push(obj                           );
+        lastNonEmptyUnparseable = false;
+      } else {
+        lastNonEmptyUnparseable = true;
       }
     } catch {
-      // Skip partial/malformed lines
+      lastNonEmptyUnparseable = true;
     }
   }
 
-  if (parsedEntries.length === 0) {
+  if (tail.noNewlineInTruncatedWindow || parsedEntries.length === 0) {
     return {
       exists: true,
       status: null,
@@ -719,7 +1117,8 @@ async function analyzeMemberTranscript(
       failure: null,
       lastUpdatedAt: tail.mtimeMs ? new Date(tail.mtimeMs).toISOString() : null,
       mtimeMs: tail.mtimeMs,
-      steps: []
+      steps: [],
+      oversizedTerminalRecord: tail.noNewlineInTruncatedWindow || (tail.size > 0 && lastNonEmptyUnparseable)
     };
   }
 
@@ -744,10 +1143,10 @@ async function analyzeMemberTranscript(
     }
   }
 
-  let status               = 'working';
+  let status                      = lastNonEmptyUnparseable ? null : 'working';
   let activity = '';
 
-  if (lastPlannerIdx >= 0) {
+  if (lastPlannerIdx >= 0 && !lastNonEmptyUnparseable) {
     const planner = parsedEntries[lastPlannerIdx];
     const plannerStatus = String(planner.status ?? '').toUpperCase();
     const toolCalls = Array.isArray(planner.tool_calls) ? planner.tool_calls : [];
@@ -853,7 +1252,8 @@ async function analyzeMemberTranscript(
     failure,
     lastUpdatedAt: lastUpdatedAt || (tail.mtimeMs ? new Date(tail.mtimeMs).toISOString() : null),
     mtimeMs: tail.mtimeMs,
-    steps
+    steps,
+    ...(lastNonEmptyUnparseable ? { oversizedTerminalRecord: true } : {})
   };
 }
 
@@ -863,11 +1263,14 @@ function resolveMemberStatus(raw                 , transcript                   
   if (raw.killed === true || phase === 'KILLED' || desired === 'KILLED') {
     return 'killed';
   }
-  if (phase === 'STOPPED' || desired === 'STOPPED') {
+  if (phase === 'STOPPED' || (desired === 'STOPPED' && phase !== 'RUNNING')) {
     return 'stopped';
   }
   if (transcript.status) {
     return transcript.status;
+  }
+  if (transcript.oversizedTerminalRecord) {
+    return 'working';
   }
   const wakeMode = String(raw.wake_mode ?? '').toLowerCase();
   if (wakeMode === 'mentions' || wakeMode === 'all') {
@@ -892,29 +1295,41 @@ async function discoverAllSwarms(homeDir         )                             {
   for (const appDir of appDirs) {
     const metaMap = await loadConversationMetaMap(appDir);
     const brainDir = path.join(appDir, 'brain');
+    let realBrainDir        ;
     let entries          ;
     try {
+      realBrainDir = await fs.realpath(brainDir);
       entries = await fs.readdir(brainDir, { withFileTypes: true });
     } catch {
       continue;
     }
 
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
       const swarmId = entry.name;
-      const swarmDir = path.join(brainDir, swarmId, '.system_generated', 'swarm');
-      const membersPath = path.join(swarmDir, 'members.json');
-      if (!(await pathExists(membersPath))) continue;
+      if (!isSafePathSegment(swarmId)) continue;
 
-      const membersFile = await readJsonSafe                (membersPath);
+      const convDir = path.join(brainDir, swarmId);
+      if (!(await isPathWithinRealDir(realBrainDir, convDir))) continue;
+
+      const swarmDir = path.join(convDir, '.system_generated', 'swarm');
+      const membersPath = path.join(swarmDir, 'members.json');
+      const safeMembersPath = await isPathWithinRealDir(realBrainDir, membersPath);
+      if (!safeMembersPath) continue;
+
+      const membersFile = await readJsonSafe                (safeMembersPath);
       if (!membersFile || typeof membersFile !== 'object') continue;
 
-      const swarmJson = await readJsonSafe                      (path.join(swarmDir, 'swarm.json'));
+      const swarmJsonPath = path.join(swarmDir, 'swarm.json');
+      const safeSwarmJsonPath = await isPathWithinRealDir(realBrainDir, swarmJsonPath);
+      const swarmJson = safeSwarmJsonPath
+        ? await readJsonSafe                      (safeSwarmJsonPath)
+        : null;
       const backend = typeof swarmJson?.backend === 'string' && swarmJson.backend ? swarmJson.backend : 'local';
 
       let mtimeMs = 0;
       try {
-        const st = await fs.stat(membersPath);
+        const st = await fs.stat(safeMembersPath);
         mtimeMs = st.mtimeMs;
       } catch {
         // ignore
@@ -953,7 +1368,10 @@ async function discoverAllSwarms(homeDir         )                             {
   return discovered;
 }
 
-async function buildSwarmSummaryAndMembers(swarm                 )           
+async function buildSwarmSummaryAndMembers(
+  swarm                 ,
+  options                        
+)           
                           
                                 
                      
@@ -961,8 +1379,14 @@ async function buildSwarmSummaryAndMembers(swarm                 )
                      
                                    
                                         
+                              
    {
-  const board = await readBoardPosts(path.join(swarm.swarmDir, 'board.jsonl'));
+  const brainDir = path.join(swarm.appDir, 'brain');
+  const rawBoardPath = path.join(swarm.swarmDir, 'board.jsonl');
+  const safeBoardPath = await isPathWithinRealDir(brainDir, rawBoardPath);
+  const board = safeBoardPath
+    ? await readBoardPosts(safeBoardPath, { sinceSeq: options?.sinceSeq })
+    : { posts: [], headSeq: 0, channels: ['main'], mtimeMs: 0, truncatedRead: false };
   const rawMembers = swarm.membersFile.members ?? {};
   const memberEntries = Object.entries(rawMembers).sort(([a], [b]) => {
     if (a === 'coordinator') return -1;
@@ -1125,7 +1549,8 @@ async function buildSwarmSummaryAndMembers(swarm                 )
     headSeq: board.headSeq,
     channels: board.channels,
     systemAttention,
-    transcriptMtimes
+    transcriptMtimes,
+    boardTruncatedRead: board.truncatedRead
   };
 }
 
@@ -1142,30 +1567,65 @@ function swarmMatchesWorkspace(swarm                 , workspacePath        )   
   return false;
 }
 
+function formatSwarmQualifiedId(swarm                 )         {
+  return `${path.basename(swarm.appDir)}:${swarm.swarmId}`;
+}
+
 async function resolveTargetSwarm(
   options                                              ,
   homeDir         
-)                                  {
-  const all = await discoverAllSwarms(homeDir);
-  if (all.length === 0) return null;
-
-  if (options.swarmId && options.swarmId.trim()) {
-    const targetId = options.swarmId.trim();
-    const exact = all.find((s) => s.swarmId === targetId);
-    if (exact) return exact;
-    const prefix = all.find((s) => s.swarmId.startsWith(targetId));
-    if (prefix) return prefix;
-    return null;
+)                                                                                 {
+  let parsedId                                                   = null;
+  if (options.swarmId !== undefined && options.swarmId.trim()) {
+    const validated = validateSwarmIdInput(options.swarmId);
+    if (!validated.ok) {
+      return { swarm: null, error: validated.error };
+    }
+    parsedId = { appDirFilter: validated.appDirFilter, idPart: validated.idPart };
   }
 
-  const candidates =
-    options.workspacePath && options.workspacePath.trim()
-      ? all.filter((s) => swarmMatchesWorkspace(s, options.workspacePath .trim()))
-      : all;
-  if (candidates.length === 0) return null;
+  const all = await discoverAllSwarms(homeDir);
+  if (all.length === 0) return { swarm: null };
+
+  // Always apply workspacePath filter together with swarmId when both are provided
+  const wsFilter = options.workspacePath?.trim();
+  const pool = wsFilter ? all.filter((s) => swarmMatchesWorkspace(s, wsFilter)) : all;
+  if (pool.length === 0) return { swarm: null };
+
+  if (parsedId) {
+    const rootFiltered = parsedId.appDirFilter
+      ? pool.filter((s) => path.basename(s.appDir).toLowerCase() === parsedId .appDirFilter .toLowerCase())
+      : pool;
+    const exactMatches = rootFiltered.filter((s) => s.swarmId === parsedId .idPart);
+    if (exactMatches.length === 1) {
+      return { swarm: exactMatches[0] };
+    }
+    if (exactMatches.length > 1) {
+      const qualified = exactMatches.map(formatSwarmQualifiedId).sort();
+      return {
+        swarm: null,
+        error: `Ambiguous swarmId "${options.swarmId .trim()}" matches multiple AGY roots (${qualified.join(', ')}); qualify as "<root>:<swarmId>" or pass workspacePath`,
+        matches: qualified
+      };
+    }
+
+    const prefixMatches = rootFiltered.filter((s) => s.swarmId.startsWith(parsedId .idPart));
+    if (prefixMatches.length === 1) {
+      return { swarm: prefixMatches[0] };
+    }
+    if (prefixMatches.length > 1) {
+      const qualified = prefixMatches.map(formatSwarmQualifiedId).sort();
+      return {
+        swarm: null,
+        error: `Ambiguous swarmId prefix "${options.swarmId .trim()}" matches ${prefixMatches.length} swarms: ${qualified.join(', ')}`,
+        matches: qualified
+      };
+    }
+    return { swarm: null };
+  }
 
   const evaluated = await Promise.all(
-    candidates.map(async (s) => ({ swarm: s, info: await buildSwarmSummaryAndMembers(s) }))
+    pool.map(async (s) => ({ swarm: s, info: await buildSwarmSummaryAndMembers(s) }))
   );
   evaluated.sort((a, b) => {
     if (a.info.listItem.active !== b.info.listItem.active) {
@@ -1176,7 +1636,7 @@ async function resolveTargetSwarm(
     return tb - ta;
   });
 
-  return evaluated[0].swarm;
+  return { swarm: evaluated[0].swarm };
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,8 +1649,10 @@ export function capSnapshotToBytes(snapshot                     , maxBytes = MAX
   {
   const working                      = {
     ...snapshot,
+    workspacePaths: [...snapshot.workspacePaths],
+    channels: [...snapshot.channels],
     members: snapshot.members.map((m) => ({ ...m })),
-    messages: snapshot.messages.map((msg) => ({ ...msg })),
+    messages: snapshot.messages.map((msg) => ({ ...msg, mentions: [...msg.mentions] })),
     systemAttention: snapshot.systemAttention.map((a) => ({ ...a }))
   };
 
@@ -1201,11 +1663,26 @@ export function capSnapshotToBytes(snapshot                     , maxBytes = MAX
 
   working.truncated = true;
 
-  // Stage 1: progressively shrink message text length
+  // Stage 1: clamp oversized metadata strings/arrays and progressively shrink message text
+  working.title = truncateText(working.title, 160);
+  working.backend = truncateText(working.backend, 64);
+  working.updatedAt = working.updatedAt ? truncateText(working.updatedAt, 64) : null;
+  working.workspacePaths = working.workspacePaths.slice(0, 4).map((p) => truncateText(p, 240));
+  working.channels = working.channels.slice(0, 16).map((c) => truncateText(c, 64));
+
   for (const limit of [600, 320, 160, 80]) {
     for (const msg of working.messages) {
       if (msg.text.length > limit) {
         msg.text = truncateText(msg.text, limit);
+      }
+      if (msg.channel.length > 48) {
+        msg.channel = truncateText(msg.channel, 48);
+      }
+      if (msg.agent.length > 48) {
+        msg.agent = truncateText(msg.agent, 48);
+      }
+      if (msg.mentions.length > 8) {
+        msg.mentions = msg.mentions.slice(0, 8).map((m) => truncateText(m, 32));
       }
     }
     json = JSON.stringify(working);
@@ -1224,22 +1701,35 @@ export function capSnapshotToBytes(snapshot                     , maxBytes = MAX
     return { json, snapshot: working };
   }
 
-  // Stage 3: drop killed members and trim activities/plan
+  // Stage 3: drop killed members and clamp member/plan/narrator/attention/channel metadata
+  working.workspacePaths = [];
+  working.channels = working.channels.slice(0, 4).map((c) => truncateText(c, 32));
   working.members = working.members
     .filter((m) => !m.killed)
     .map((m) => ({
       ...m,
+      name: truncateText(m.name, 48),
+      conversationId: truncateText(m.conversationId, 64),
+      role: truncateText(m.role, 32),
+      addedBy: m.addedBy ? truncateText(m.addedBy, 48) : null,
+      model: truncateText(m.model, 64),
+      workspacePath: m.workspacePath ? truncateText(m.workspacePath, 160) : null,
       activity: truncateText(m.activity, 60),
       failure: m.failure ? { kind: m.failure.kind, message: truncateText(m.failure.message, 80) } : null
     }));
   working.plan = working.plan ? { goalTitle: truncateText(working.plan.goalTitle ?? '', 80) } : null;
   working.narrator = working.narrator ? { headline: truncateText(working.narrator.headline ?? '', 80) } : null;
+  working.systemAttention = working.systemAttention.map((a) => ({
+    ...a,
+    member: a.member ? truncateText(a.member, 48) : undefined,
+    message: truncateText(a.message, 120)
+  }));
   json = JSON.stringify(working);
   if (Buffer.byteLength(json, 'utf8') <= maxBytes) {
     return { json, snapshot: working };
   }
 
-  // Stage 4: trim member list and attention list until strictly <= maxBytes
+  // Stage 4: trim member list, attention list, and channels until strictly <= maxBytes
   while (working.members.length > 0 && Buffer.byteLength(json, 'utf8') > maxBytes) {
     working.members.pop();
     json = JSON.stringify(working);
@@ -1248,20 +1738,24 @@ export function capSnapshotToBytes(snapshot                     , maxBytes = MAX
     working.systemAttention.pop();
     json = JSON.stringify(working);
   }
+  while (working.channels.length > 0 && Buffer.byteLength(json, 'utf8') > maxBytes) {
+    working.channels.pop();
+    json = JSON.stringify(working);
+  }
   if (Buffer.byteLength(json, 'utf8') <= maxBytes) {
     return { json, snapshot: working };
   }
 
-  // Final guaranteed minimal fallback
+  // Stage 5: Final guaranteed minimal fallback with measured UTF-8 byte verification
   const minimal                      = {
-    swarmId: truncateText(working.swarmId, 64),
-    title: truncateText(working.title, 80),
-    backend: working.backend,
+    swarmId: truncateUtf8Bytes(working.swarmId, 64),
+    title: truncateUtf8Bytes(working.title, 80),
+    backend: truncateUtf8Bytes(working.backend, 32),
     workspacePaths: [],
     active: working.active,
     headSeq: working.headSeq,
-    updatedAt: working.updatedAt,
-    channels: working.channels.slice(0, 4),
+    updatedAt: working.updatedAt ? truncateUtf8Bytes(working.updatedAt, 40) : null,
+    channels: working.channels.slice(0, 4).map((c) => truncateUtf8Bytes(c, 32)),
     plan: null,
     narrator: null,
     counts: working.counts,
@@ -1270,7 +1764,28 @@ export function capSnapshotToBytes(snapshot                     , maxBytes = MAX
     messages: [],
     truncated: true
   };
-  return { json: JSON.stringify(minimal), snapshot: minimal };
+
+  let minimalJson = JSON.stringify(minimal);
+  if (Buffer.byteLength(minimalJson, 'utf8') > maxBytes) {
+    minimal.channels = [];
+    minimalJson = JSON.stringify(minimal);
+  }
+  if (Buffer.byteLength(minimalJson, 'utf8') > maxBytes) {
+    minimal.updatedAt = null;
+    minimalJson = JSON.stringify(minimal);
+  }
+  if (Buffer.byteLength(minimalJson, 'utf8') > maxBytes) {
+    minimal.title = '';
+    minimal.backend = '';
+    minimalJson = JSON.stringify(minimal);
+  }
+  if (Buffer.byteLength(minimalJson, 'utf8') > maxBytes) {
+    const overhead = Buffer.byteLength(JSON.stringify({ ...minimal, swarmId: '' }), 'utf8');
+    minimal.swarmId = truncateUtf8Bytes(minimal.swarmId, Math.max(0, maxBytes - overhead));
+    minimalJson = JSON.stringify(minimal);
+  }
+
+  return { json: minimalJson, snapshot: minimal };
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,7 +1802,13 @@ async function runGit(
       windowsHide: true,
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: 4 * 1024 * 1024,
-      encoding: 'utf8'
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_EDITOR: 'true',
+        GIT_OPTIONAL_LOCKS: '0'
+      }
     });
     return { ok: true, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
   } catch (err) {
@@ -1335,6 +1856,17 @@ function parsePorcelainZ(stdout        )
   return { dirtyCount, untrackedCount, files };
 }
 
+function parseRevListCounts(stdout        )                                           {
+  const parts = stdout.trim().split(/\s+/);
+  if (parts.length !== 2) return null;
+  const behind = Number.parseInt(parts[0], 10);
+  const ahead = Number.parseInt(parts[1], 10);
+  if (!Number.isFinite(behind) || !Number.isFinite(ahead) || behind < 0 || ahead < 0) {
+    return null;
+  }
+  return { behind, ahead };
+}
+
 async function resolveBaseRepoFromWorktree(worktreePath        )                         {
   const res = await runGit(['rev-parse', '--git-common-dir'], worktreePath);
   if (!res.ok) return null;
@@ -1375,18 +1907,14 @@ async function inspectSingleWorktree(
       aheadCount: 0,
       behindCount: 0,
       changedFiles: [],
+      statusVerified: false,
+      ancestryVerified: false,
       unmergedRisk: false
     };
   }
 
-  const [branchRes, shortShaRes, fullShaRes, statusRes] = await Promise.all([
-    runGit(['symbolic-ref', '--short', '-q', 'HEAD'], normWs),
-    runGit(['rev-parse', '--short', 'HEAD'], normWs),
-    runGit(['rev-parse', 'HEAD'], normWs),
-    runGit(['status', '--porcelain=v1', '-z'], normWs)
-  ]);
-
-  if (!fullShaRes.ok) {
+  const insideRes = await runGit(['rev-parse', '--is-inside-work-tree'], normWs);
+  if (!insideRes.ok || insideRes.stdout.trim() !== 'true') {
     return {
       name: member.name,
       status: member.status,
@@ -1403,74 +1931,211 @@ async function inspectSingleWorktree(
       aheadCount: 0,
       behindCount: 0,
       changedFiles: [],
-      unmergedRisk: false,
-      error: truncateText(fullShaRes.stderr.trim() || 'Not a git repository', 200)
+      statusVerified: false,
+      ancestryVerified: false,
+      unmergedRisk: true,
+      error: truncateText(insideRes.stderr.trim() || 'Not a git repository', 200)
+    };
+  }
+
+  const [branchRes, shortShaRes, fullShaRes, statusRes] = await Promise.all([
+    runGit(['symbolic-ref', '--short', '-q', 'HEAD'], normWs),
+    runGit(['rev-parse', '--short', 'HEAD'], normWs),
+    runGit(['rev-parse', '--verify', 'HEAD'], normWs),
+    runGit(['status', '--porcelain=v1', '-z', '-uall'], normWs)
+  ]);
+
+  const fullHeadCandidate = fullShaRes.ok ? fullShaRes.stdout.trim() : '';
+  if (!fullShaRes.ok || !GIT_OID_RE.test(fullHeadCandidate)) {
+    return {
+      name: member.name,
+      status: member.status,
+      killed: member.killed,
+      donePosted: member.donePosted,
+      workspaceMode: member.workspaceMode,
+      workspacePath: displayWs,
+      exists: true,
+      branch: branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : null,
+      headSha: null,
+      fullHeadSha: null,
+      dirtyCount: statusRes.ok ? parsePorcelainZ(statusRes.stdout).dirtyCount : 0,
+      untrackedCount: statusRes.ok ? parsePorcelainZ(statusRes.stdout).untrackedCount : 0,
+      aheadCount: 0,
+      behindCount: 0,
+      changedFiles: statusRes.ok ? parsePorcelainZ(statusRes.stdout).files.sort() : [],
+      statusVerified: statusRes.ok,
+      ancestryVerified: false,
+      unmergedRisk: true,
+      error: truncateText(fullShaRes.stderr.trim() || 'Unable to resolve valid HEAD commit OID', 200)
     };
   }
 
   const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : null;
-  const headSha = shortShaRes.ok ? shortShaRes.stdout.trim() : null;
-  const fullHeadSha = fullShaRes.stdout.trim();
-  const parsedStatus = statusRes.ok
+  const fullHeadSha = fullHeadCandidate;
+  const headSha =
+    shortShaRes.ok && shortShaRes.stdout.trim()
+      ? shortShaRes.stdout.trim()
+      : fullHeadSha.slice(0, 7);
+
+  const statusVerified = statusRes.ok;
+  const parsedStatus = statusVerified
     ? parsePorcelainZ(statusRes.stdout)
     : { dirtyCount: 0, untrackedCount: 0, files: [] };
 
   const changedSet = new Set        (parsedStatus.files);
+  const errors           = [];
+  if (!statusVerified) {
+    errors.push(truncateText(statusRes.stderr.trim() || 'git status failed', 200));
+  }
+
   let aheadCount = 0;
   let behindCount = 0;
+  let ancestryVerified = false;
 
-  // Compare against baseRepoPath HEAD if reachable (linked share worktrees),
-  // falling back to upstream/origin refs for isolated branch clones whose base moved on.
-  let effectiveBaseRef = baseHeadSha;
-  if (!effectiveBaseRef && baseRepoPath && (await isDirectory(baseRepoPath))) {
-    const baseRes = await runGit(['rev-parse', 'HEAD'], baseRepoPath);
-    if (baseRes.ok && baseRes.stdout.trim()) {
-      effectiveBaseRef = baseRes.stdout.trim();
-    }
-  }
+  const sameAsBase =
+    Boolean(baseRepoPath) && (await pathsReferToSameDirectory(normWs, baseRepoPath ));
 
-  let compareRef                = null;
-  if (effectiveBaseRef) {
-    const verifyRes = await runGit(['cat-file', '-e', `${effectiveBaseRef}^{commit}`], normWs);
-    if (verifyRes.ok) {
-      compareRef = effectiveBaseRef;
-    }
-  }
-  if (!compareRef) {
-    for (const fallbackRef of ['@{upstream}', 'origin/HEAD', 'origin/main', 'origin/master']) {
-      const refRes = await runGit(['rev-parse', '--verify', '-q', fallbackRef], normWs);
-      if (refRes.ok && refRes.stdout.trim()) {
-        compareRef = refRes.stdout.trim();
-        break;
+  if (sameAsBase) {
+    ancestryVerified = true;
+  } else if (baseRepoPath && (await isDirectory(baseRepoPath))) {
+    let effectiveBaseHead = baseHeadSha && GIT_OID_RE.test(baseHeadSha) ? baseHeadSha : null;
+    if (!effectiveBaseHead) {
+      const baseRes = await runGit(['rev-parse', '--verify', 'HEAD'], baseRepoPath);
+      const baseCandidate = baseRes.ok ? baseRes.stdout.trim() : '';
+      if (GIT_OID_RE.test(baseCandidate)) {
+        effectiveBaseHead = baseCandidate;
       }
     }
-  }
 
-  if (compareRef) {
-    const revListRes = await runGit(['rev-list', '--left-right', '--count', `${compareRef}...HEAD`], normWs);
-    if (revListRes.ok) {
-      const parts = revListRes.stdout.trim().split(/\s+/);
-      if (parts.length === 2) {
-        behindCount = Number.parseInt(parts[0], 10) || 0;
-        aheadCount = Number.parseInt(parts[1], 10) || 0;
-      }
-    }
-    const mbRes = await runGit(['merge-base', compareRef, 'HEAD'], normWs);
-    if (mbRes.ok && mbRes.stdout.trim()) {
-      const diffRes = await runGit(['diff', '--name-only', '-z', mbRes.stdout.trim(), 'HEAD', '--'], normWs);
-      if (diffRes.ok) {
-        for (const f of diffRes.stdout.split('\0')) {
-          if (f.trim()) changedSet.add(f.trim().replace(/\\/g, '/'));
+    if (!effectiveBaseHead) {
+      errors.push('Unable to resolve base repository HEAD');
+    } else {
+      const hasBaseInWorktree = await runGit(['cat-file', '-e', `${effectiveBaseHead}^{commit}`], normWs);
+      if (hasBaseInWorktree.ok) {
+        const [revListRes, mbRes] = await Promise.all([
+          runGit(['rev-list', '--left-right', '--count', `${effectiveBaseHead}...HEAD`], normWs),
+          runGit(['merge-base', effectiveBaseHead, 'HEAD'], normWs)
+        ]);
+        const counts = revListRes.ok ? parseRevListCounts(revListRes.stdout) : null;
+        const mbSha = mbRes.ok ? mbRes.stdout.trim() : '';
+        if (counts && GIT_OID_RE.test(mbSha)) {
+          behindCount = counts.behind;
+          aheadCount = counts.ahead;
+          const diffRes = await runGit(['diff', '--name-only', '-z', mbSha, 'HEAD', '--'], normWs);
+          if (diffRes.ok) {
+            for (const f of diffRes.stdout.split('\0')) {
+              if (f) changedSet.add(f.replace(/\\/g, '/'));
+            }
+            ancestryVerified = true;
+          } else {
+            errors.push(truncateText(diffRes.stderr.trim() || 'git diff failed', 200));
+          }
+        } else {
+          errors.push(
+            truncateText(
+              revListRes.stderr.trim() || mbRes.stderr.trim() || 'Unable to verify ancestry against base HEAD',
+              200
+            )
+          );
+        }
+      } else {
+        // Isolated clone whose object store does not contain baseRepoPath HEAD.
+        // Prove reachability directly in baseRepoPath before ever considering HEAD merged.
+        const isAncestorInBase = await runGit(
+          ['merge-base', '--is-ancestor', fullHeadSha, effectiveBaseHead],
+          baseRepoPath
+        );
+        if (isAncestorInBase.ok) {
+          aheadCount = 0;
+          ancestryVerified = true;
+          const behindRes = await runGit(
+            ['rev-list', '--count', `${fullHeadSha}..${effectiveBaseHead}`],
+            baseRepoPath
+          );
+          if (behindRes.ok) {
+            const b = Number.parseInt(behindRes.stdout.trim(), 10);
+            if (Number.isFinite(b) && b >= 0) behindCount = b;
+          }
+        } else {
+          // Check if worker HEAD commit exists in baseRepoPath on an unmerged branch
+          const hasWorkerInBase = await runGit(
+            ['cat-file', '-e', `${fullHeadSha}^{commit}`],
+            baseRepoPath
+          );
+          if (hasWorkerInBase.ok) {
+            const [revListRes, mbRes] = await Promise.all([
+              runGit(['rev-list', '--left-right', '--count', `${effectiveBaseHead}...${fullHeadSha}`], baseRepoPath),
+              runGit(['merge-base', effectiveBaseHead, fullHeadSha], baseRepoPath)
+            ]);
+            const counts = revListRes.ok ? parseRevListCounts(revListRes.stdout) : null;
+            const mbSha = mbRes.ok ? mbRes.stdout.trim() : '';
+            if (counts && GIT_OID_RE.test(mbSha)) {
+              behindCount = counts.behind;
+              aheadCount = counts.ahead;
+              const diffRes = await runGit(
+                ['diff', '--name-only', '-z', mbSha, fullHeadSha, '--'],
+                baseRepoPath
+              );
+              if (diffRes.ok) {
+                for (const f of diffRes.stdout.split('\0')) {
+                  if (f) changedSet.add(f.replace(/\\/g, '/'));
+                }
+                ancestryVerified = true;
+              } else {
+                errors.push(truncateText(diffRes.stderr.trim() || 'git diff failed in base repo', 200));
+              }
+            } else {
+              errors.push('Unable to verify isolated worktree ancestry in base repository');
+            }
+          } else {
+            // Worker HEAD is NOT present in baseRepoPath at all -> NOT proven reachable!
+            // Inspect clone-local upstream/origin refs ONLY for diagnostic aheadCount & changedFiles.
+            let fallbackRefSha                = null;
+            for (const fallbackRef of ['@{upstream}', 'origin/HEAD', 'origin/main', 'origin/master']) {
+              const refRes = await runGit(['rev-parse', '--verify', '-q', fallbackRef], normWs);
+              const candidate = refRes.ok ? refRes.stdout.trim() : '';
+              if (GIT_OID_RE.test(candidate)) {
+                fallbackRefSha = candidate;
+                break;
+              }
+            }
+            if (fallbackRefSha) {
+              const [revListRes, mbRes] = await Promise.all([
+                runGit(['rev-list', '--left-right', '--count', `${fallbackRefSha}...HEAD`], normWs),
+                runGit(['merge-base', fallbackRefSha, 'HEAD'], normWs)
+              ]);
+              const counts = revListRes.ok ? parseRevListCounts(revListRes.stdout) : null;
+              if (counts) {
+                behindCount = counts.behind;
+                aheadCount = counts.ahead;
+              }
+              const mbSha = mbRes.ok ? mbRes.stdout.trim() : '';
+              if (GIT_OID_RE.test(mbSha)) {
+                const diffRes = await runGit(['diff', '--name-only', '-z', mbSha, 'HEAD', '--'], normWs);
+                if (diffRes.ok) {
+                  for (const f of diffRes.stdout.split('\0')) {
+                    if (f) changedSet.add(f.replace(/\\/g, '/'));
+                  }
+                }
+              }
+            }
+            ancestryVerified = false;
+            errors.push(`HEAD ${headSha} is not proven reachable from base repository`);
+          }
         }
       }
     }
+  } else {
+    errors.push('Base repository path could not be resolved; ancestry unverified');
   }
 
   const unmergedRisk =
-    parsedStatus.dirtyCount > 0 || parsedStatus.untrackedCount > 0 || aheadCount > 0;
-  const statusError = !statusRes.ok
-    ? truncateText(statusRes.stderr.trim() || 'git status failed', 200)
-    : undefined;
+    parsedStatus.dirtyCount > 0 ||
+    parsedStatus.untrackedCount > 0 ||
+    aheadCount > 0 ||
+    !statusVerified ||
+    !ancestryVerified ||
+    errors.length > 0;
 
   return {
     name: member.name,
@@ -1488,8 +2153,10 @@ async function inspectSingleWorktree(
     aheadCount,
     behindCount,
     changedFiles: Array.from(changedSet).sort(),
+    statusVerified,
+    ancestryVerified,
     unmergedRisk,
-    ...(statusError ? { error: statusError } : {})
+    ...(errors.length > 0 ? { error: errors.join('; ') } : {})
   };
 }
 
@@ -1567,7 +2234,19 @@ export async function runSwarmSnapshot(
   const channel = typeof args.channel === 'string' && args.channel.trim() ? normalizeChannelName(args.channel) : undefined;
   const sinceSeq = typeof args.sinceSeq === 'number' && Number.isFinite(args.sinceSeq) ? Math.floor(args.sinceSeq) : undefined;
 
-  const swarm = await resolveTargetSwarm({ swarmId, workspacePath }, homeDir);
+  const resolved = await resolveTargetSwarm({ swarmId, workspacePath }, homeDir);
+  if (resolved.error) {
+    return {
+      text: JSON.stringify({
+        error: resolved.error,
+        swarmId: swarmId ?? null,
+        workspacePath: workspacePath ?? null,
+        ...(resolved.matches ? { matches: resolved.matches } : {})
+      }),
+      isError: true
+    };
+  }
+  const swarm = resolved.swarm;
   if (!swarm) {
     return {
       text: JSON.stringify({ error: 'No matching AGY swarm found', swarmId: swarmId ?? null, workspacePath: workspacePath ?? null }),
@@ -1575,29 +2254,41 @@ export async function runSwarmSnapshot(
     };
   }
 
-  const built = await buildSwarmSummaryAndMembers(swarm);
+  const built = await buildSwarmSummaryAndMembers(swarm, { sinceSeq });
+  const brainDir = path.join(swarm.appDir, 'brain');
 
-  // Read optional plan.json and view.json (including narrator fallback dir)
-  const planJson = await readJsonSafe  
-                                             
-                                    
-                        
-    (path.join(swarm.swarmDir, 'plan.json'));
+  // Read optional plan.json and view.json (including narrator fallback dir with strict containment)
+  const safePlanPath = await isPathWithinRealDir(brainDir, path.join(swarm.swarmDir, 'plan.json'));
+  const planJson = safePlanPath
+    ? await readJsonSafe  
+                                                 
+                                        
+                            
+        (safePlanPath)
+    : null;
 
-  let viewJson = await readJsonSafe  
-                      
-                   
-                          
-    (path.join(swarm.swarmDir, 'view.json'));
-
-  if (!viewJson) {
-    const narratorMember = built.members.find((m) => m.name === 'narrator' || m.role === 'narrator');
-    if (narratorMember?.conversationId) {
-      viewJson = await readJsonSafe  
+  const safeSwarmViewPath = await isPathWithinRealDir(brainDir, path.join(swarm.swarmDir, 'view.json'));
+  let viewJson = safeSwarmViewPath
+    ? await readJsonSafe  
                           
                        
                               
-        (path.join(swarm.appDir, 'brain', narratorMember.conversationId, 'swarm_view', 'view.json'));
+        (safeSwarmViewPath)
+    : null;
+
+  if (!viewJson) {
+    const narratorMember = built.members.find((m) => m.name === 'narrator' || m.role === 'narrator');
+    const narratorConvId = narratorMember?.conversationId;
+    if (narratorConvId && isSafePathSegment(narratorConvId)) {
+      const candidateViewPath = path.join(brainDir, narratorConvId, 'swarm_view', 'view.json');
+      const safeNarratorViewPath = await isPathWithinRealDir(brainDir, candidateViewPath);
+      if (safeNarratorViewPath) {
+        viewJson = await readJsonSafe  
+                            
+                         
+                                
+          (safeNarratorViewPath);
+      }
     }
   }
 
@@ -1641,7 +2332,7 @@ export async function runSwarmSnapshot(
     systemAttention: built.systemAttention,
     members: built.members,
     messages: slicedMsgs,
-    truncated: msgs.length > slicedMsgs.length
+    truncated: built.boardTruncatedRead || msgs.length > slicedMsgs.length
   };
 
   const capped = capSnapshotToBytes(snapshot, MAX_SNAPSHOT_BYTES);
@@ -1667,7 +2358,19 @@ export async function runSwarmWorkerTranscript(
   const rawMax = typeof args.maxSteps === 'number' && Number.isFinite(args.maxSteps) ? Math.floor(args.maxSteps) : 20;
   const maxSteps = Math.max(1, Math.min(100, rawMax));
 
-  const swarm = await resolveTargetSwarm({ swarmId, workspacePath }, homeDir);
+  const resolved = await resolveTargetSwarm({ swarmId, workspacePath }, homeDir);
+  if (resolved.error) {
+    return {
+      text: JSON.stringify({
+        error: resolved.error,
+        swarmId: swarmId ?? null,
+        workspacePath: workspacePath ?? null,
+        ...(resolved.matches ? { matches: resolved.matches } : {})
+      }),
+      isError: true
+    };
+  }
+  const swarm = resolved.swarm;
   if (!swarm) {
     return {
       text: JSON.stringify({ error: 'No matching AGY swarm found', swarmId: swarmId ?? null, workspacePath: workspacePath ?? null }),
@@ -1736,7 +2439,19 @@ export async function runSwarmWorktreeAudit(
   const workspacePath = typeof args.workspacePath === 'string' && args.workspacePath.trim() ? args.workspacePath.trim() : undefined;
   const explicitBaseRepo = typeof args.baseRepoPath === 'string' && args.baseRepoPath.trim() ? args.baseRepoPath.trim() : undefined;
 
-  const swarm = await resolveTargetSwarm({ swarmId, workspacePath }, homeDir);
+  const resolved = await resolveTargetSwarm({ swarmId, workspacePath }, homeDir);
+  if (resolved.error) {
+    return {
+      text: JSON.stringify({
+        error: resolved.error,
+        swarmId: swarmId ?? null,
+        workspacePath: workspacePath ?? null,
+        ...(resolved.matches ? { matches: resolved.matches } : {})
+      }),
+      isError: true
+    };
+  }
+  const swarm = resolved.swarm;
   if (!swarm) {
     return {
       text: JSON.stringify({ error: 'No matching AGY swarm found', swarmId: swarmId ?? null, workspacePath: workspacePath ?? null }),
@@ -1773,9 +2488,10 @@ export async function runSwarmWorktreeAudit(
 
   let baseHeadSha                = null;
   if (baseRepoPath && (await isDirectory(baseRepoPath))) {
-    const headRes = await runGit(['rev-parse', 'HEAD'], baseRepoPath);
-    if (headRes.ok && headRes.stdout.trim()) {
-      baseHeadSha = headRes.stdout.trim();
+    const headRes = await runGit(['rev-parse', '--verify', 'HEAD'], baseRepoPath);
+    const candidate = headRes.ok ? headRes.stdout.trim() : '';
+    if (GIT_OID_RE.test(candidate)) {
+      baseHeadSha = candidate;
     }
   }
 
@@ -1810,11 +2526,14 @@ export async function runSwarmWorktreeAudit(
     .map((wt) => wt.name);
 
   const errorMembers = worktrees
-    .filter((wt) => wt.exists && Boolean(wt.error))
+    .filter((wt) => wt.exists && (Boolean(wt.error) || !wt.statusVerified || !wt.ancestryVerified))
     .map((wt) => wt.name);
 
   const safeToKillAll =
-    unmergedMembers.length === 0 && collisions.length === 0 && errorMembers.length === 0;
+    unmergedMembers.length === 0 &&
+    collisions.length === 0 &&
+    errorMembers.length === 0 &&
+    worktrees.every((wt) => !wt.exists || (wt.statusVerified && wt.ancestryVerified));
 
   let summary        ;
   if (worktrees.length === 0) {
@@ -2075,13 +2794,166 @@ export async function dispatchToolCall(
   }
 }
 
+class ByteQueue {
+          chunks           = [];
+          headIdx = 0;
+          headOffset = 0;
+          totalLen = 0;
+
+  get length()         {
+    return this.totalLen;
+  }
+
+  push(chunk        )       {
+    if (chunk.length === 0) return;
+    this.chunks.push(chunk);
+    this.totalLen += chunk.length;
+  }
+
+  clear()       {
+    this.chunks = [];
+    this.headIdx = 0;
+    this.headOffset = 0;
+    this.totalLen = 0;
+  }
+
+          maybeCompact()       {
+    if (this.headIdx > 64 && this.headIdx * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIdx);
+      this.headIdx = 0;
+    }
+  }
+
+  peekByte(index        )         {
+    if (index < 0 || index >= this.totalLen) return -1;
+    let remaining = index;
+    for (let i = this.headIdx; i < this.chunks.length; i++) {
+      const chunk = this.chunks[i];
+      const start = i === this.headIdx ? this.headOffset : 0;
+      const avail = chunk.length - start;
+      if (remaining < avail) {
+        return chunk[start + remaining];
+      }
+      remaining -= avail;
+    }
+    return -1;
+  }
+
+  peekBytes(maxBytes        )         {
+    const count = Math.min(maxBytes, this.totalLen);
+    if (count <= 0) return Buffer.alloc(0);
+    const first = this.chunks[this.headIdx];
+    const firstAvail = first.length - this.headOffset;
+    if (count <= firstAvail) {
+      return first.subarray(this.headOffset, this.headOffset + count);
+    }
+    const out = Buffer.allocUnsafe(count);
+    let copied = 0;
+    for (let i = this.headIdx; i < this.chunks.length && copied < count; i++) {
+      const chunk = this.chunks[i];
+      const start = i === this.headIdx ? this.headOffset : 0;
+      const take = Math.min(chunk.length - start, count - copied);
+      chunk.copy(out, copied, start, start + take);
+      copied += take;
+    }
+    return out;
+  }
+
+  indexOfByte(targetByte        )         {
+    let offset = 0;
+    for (let i = this.headIdx; i < this.chunks.length; i++) {
+      const chunk = this.chunks[i];
+      const start = i === this.headIdx ? this.headOffset : 0;
+      const idx = chunk.indexOf(targetByte, start);
+      if (idx !== -1) {
+        return offset + (idx - start);
+      }
+      offset += chunk.length - start;
+    }
+    return -1;
+  }
+
+  consume(count        )         {
+    const n = Math.min(count, this.totalLen);
+    if (n <= 0) return Buffer.alloc(0);
+    const first = this.chunks[this.headIdx];
+    const firstAvail = first.length - this.headOffset;
+    if (n <= firstAvail) {
+      const slice = first.subarray(this.headOffset, this.headOffset + n);
+      this.headOffset += n;
+      this.totalLen -= n;
+      if (this.headOffset >= first.length) {
+        this.headIdx += 1;
+        this.headOffset = 0;
+        this.maybeCompact();
+      }
+      return slice;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let copied = 0;
+    while (copied < n && this.headIdx < this.chunks.length) {
+      const chunk = this.chunks[this.headIdx];
+      const avail = chunk.length - this.headOffset;
+      const take = Math.min(avail, n - copied);
+      chunk.copy(out, copied, this.headOffset, this.headOffset + take);
+      copied += take;
+      this.headOffset += take;
+      this.totalLen -= take;
+      if (this.headOffset >= chunk.length) {
+        this.headIdx += 1;
+        this.headOffset = 0;
+      }
+    }
+    this.maybeCompact();
+    return out;
+  }
+
+  discard(count        )         {
+    const n = Math.min(count, this.totalLen);
+    let left = n;
+    while (left > 0 && this.headIdx < this.chunks.length) {
+      const chunk = this.chunks[this.headIdx];
+      const avail = chunk.length - this.headOffset;
+      if (left < avail) {
+        this.headOffset += left;
+        this.totalLen -= left;
+        left = 0;
+        break;
+      }
+      left -= avail;
+      this.totalLen -= avail;
+      this.headIdx += 1;
+      this.headOffset = 0;
+    }
+    this.maybeCompact();
+    return n;
+  }
+}
+
+                                        
+                   
+                         
+                           
+                                 
+                              
+ 
+
 export class McpStdioServer {
                    homeDir         ;
-          inFlight = 0;
-          stdinEnded = false;
+                   maxFrameBytes        ;
+                   maxDiscardBytes        ;
+                   maxConcurrentRequests        ;
+                   maxPendingRequests        ;
 
-  constructor(options                       ) {
+  constructor(options                        ) {
     this.homeDir = options?.homeDir;
+    this.maxFrameBytes = options?.maxFrameBytes ?? MAX_FRAME_BYTES;
+    this.maxDiscardBytes = options?.maxDiscardBytes ?? MAX_DISCARD_BYTES;
+    this.maxConcurrentRequests = Math.max(1, options?.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS);
+    this.maxPendingRequests = Math.max(
+      this.maxConcurrentRequests,
+      options?.maxPendingRequests ?? DEFAULT_MAX_PENDING_REQUESTS
+    );
   }
 
   async handleMessage(raw         )                                  {
@@ -2095,6 +2967,19 @@ export class McpStdioServer {
 
     const msg = raw                  ;
     const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
+    if (hasId) {
+      const validId =
+        msg.id === null ||
+        typeof msg.id === 'string' ||
+        (typeof msg.id === 'number' && Number.isFinite(msg.id));
+      if (!validId) {
+        return {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Invalid Request: id must be a string, finite number, or null' }
+        };
+      }
+    }
     const id = hasId ? (msg.id                          ) : null;
 
     if (msg.jsonrpc !== '2.0' || typeof msg.method !== 'string' || !msg.method) {
@@ -2106,26 +2991,37 @@ export class McpStdioServer {
     }
 
     const method = msg.method;
-    const params =
-      msg.params && typeof msg.params === 'object' && !Array.isArray(msg.params)
-        ? (msg.params                           )
-        : {};
 
-    // Notifications (no id) produce no JSON-RPC response
-    if (!hasId || method === 'notifications/initialized' || method.startsWith('notifications/')) {
+    // Notifications (strictly those with NO id) produce no JSON-RPC response.
+    // A message WITH an id whose method starts with notifications/ is an invalid request
+    // for a non-existent RPC method and must return -32601 instead of hanging.
+    if (!hasId) {
       return null;
     }
 
+    if (
+      msg.params !== undefined &&
+      (msg.params === null || typeof msg.params !== 'object' || Array.isArray(msg.params))
+    ) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'Invalid params: expected an object' }
+      };
+    }
+    const params = (msg.params                                       ) ?? {};
+
     if (method === 'initialize') {
       const requestedVersion =
-        typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
-          ? params.protocolVersion.trim()
-          : DEFAULT_PROTOCOL_VERSION;
+        typeof params.protocolVersion === 'string' ? params.protocolVersion.trim() : '';
+      const negotiatedVersion = (SUPPORTED_PROTOCOL_VERSIONS                     ).includes(requestedVersion)
+        ? requestedVersion
+        : LATEST_PROTOCOL_VERSION;
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: requestedVersion,
+          protocolVersion: negotiatedVersion,
           capabilities: {
             tools: {}
           },
@@ -2206,8 +3102,16 @@ export class McpStdioServer {
   }
 
   listen(input           = process.stdin, output           = process.stdout, onExit             )       {
-    let buffer = Buffer.alloc(0);
-    let discardingOversizedLine = false;
+    const queue = new ByteQueue();
+    let mode                                                                              = 'idle';
+    let discardRemaining = 0;
+    let stdinEnded = false;
+    let activeRequests = 0;
+    const pendingTasks                    = [];
+    let pendingWrites = 0;
+    let outputNeedsDrain = false;
+    let outputErrored = false;
+    let inputPaused = false;
     let drainExitCalled = false;
 
     const triggerExit = ()       => {
@@ -2216,14 +3120,116 @@ export class McpStdioServer {
       onExit?.();
     };
 
-    const writePayload = (payload         , useContentLength         )       => {
-      const serialized = JSON.stringify(payload);
-      if (useContentLength) {
-        const byteLen = Buffer.byteLength(serialized, 'utf8');
-        output.write(`Content-Length: ${byteLen}\r\n\r\n${serialized}`);
-      } else {
-        output.write(`${serialized}\n`);
+    const maybeFinish = ()       => {
+      const doneReading = stdinEnded || mode === 'closed-framing-error';
+      if (!doneReading) return;
+      if (activeRequests === 0 && pendingTasks.length === 0 && (outputErrored || (pendingWrites === 0 && !outputNeedsDrain))) {
+        triggerExit();
       }
+    };
+
+    const pauseInput = ()       => {
+      if (!inputPaused) {
+        inputPaused = true;
+        input.pause();
+      }
+    };
+
+    const maybeResumeInput = ()       => {
+      if (!inputPaused) return;
+      if (stdinEnded || mode === 'closed-framing-error') return;
+      if (outputNeedsDrain) return;
+      if (activeRequests + pendingTasks.length >= this.maxPendingRequests) return;
+      inputPaused = false;
+      input.resume();
+    };
+
+    const outStream = output                
+                                                                                    
+                                                                         
+                                                                      
+                                                                        
+     ;
+
+    const writePayload = (payload         , useContentLength         )       => {
+      if (outputErrored) return;
+      const serialized = JSON.stringify(payload);
+      const frame = useContentLength
+        ? `Content-Length: ${Buffer.byteLength(serialized, 'utf8')}\r\n\r\n${serialized}`
+        : `${serialized}\n`;
+
+      pendingWrites += 1;
+      let ok = true;
+      try {
+        ok = outStream.write(frame, () => {
+          pendingWrites = Math.max(0, pendingWrites - 1);
+          maybeFinish();
+        });
+      } catch {
+        pendingWrites = Math.max(0, pendingWrites - 1);
+        outputErrored = true;
+        maybeFinish();
+        return;
+      }
+
+      if (!ok && !outputNeedsDrain) {
+        outputNeedsDrain = true;
+        pauseInput();
+        const onDrain = ()       => {
+          outputNeedsDrain = false;
+          maybeResumeInput();
+          maybeFinish();
+        };
+        if (typeof outStream.once === 'function') {
+          outStream.once('drain', onDrain);
+        } else {
+          outStream.on('drain', onDrain);
+        }
+      }
+    };
+
+    output.on('error', () => {
+      outputErrored = true;
+      outputNeedsDrain = false;
+      pendingWrites = 0;
+      pauseInput();
+      maybeFinish();
+    });
+
+    const pumpTasks = ()       => {
+      while (activeRequests < this.maxConcurrentRequests && pendingTasks.length > 0) {
+        const next = pendingTasks.shift() ;
+        next();
+      }
+      maybeResumeInput();
+      maybeFinish();
+    };
+
+    const enqueueRequest = (runner                     )       => {
+      const start = ()       => {
+        activeRequests += 1;
+        void runner().finally(() => {
+          activeRequests -= 1;
+          pumpTasks();
+        });
+      };
+      if (activeRequests < this.maxConcurrentRequests) {
+        start();
+      } else {
+        pendingTasks.push(start);
+      }
+      if (activeRequests + pendingTasks.length >= this.maxPendingRequests) {
+        pauseInput();
+      }
+    };
+
+    const failUnrecoverableFraming = (message        , useContentLength         )       => {
+      writePayload({ jsonrpc: '2.0', id: null, error: { code: -32600, message } }, useContentLength);
+      mode = 'closed-framing-error';
+      discardRemaining = 0;
+      queue.clear();
+      pauseInput();
+      maybeFinish();
     };
 
     const dispatchJsonText = (jsonText        , useContentLength         )       => {
@@ -2238,76 +3244,80 @@ export class McpStdioServer {
         return;
       }
 
-      this.inFlight += 1;
-      const done = ()       => {
-        this.inFlight -= 1;
-        if (this.stdinEnded && this.inFlight === 0) {
-          triggerExit();
-        }
-      };
-
       if (Array.isArray(parsed)) {
         if (parsed.length === 0) {
           writePayload(
             { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: empty batch' } },
             useContentLength
           );
-          done();
           return;
         }
-        void Promise.all(parsed.map((item) => this.handleMessage(item)))
-          .then((responses) => {
-            const nonNull = responses.filter((r)                       => r !== null);
-            if (nonNull.length > 0) {
-              writePayload(nonNull, useContentLength);
-            }
-          })
-          .finally(done);
+        const batch = parsed;
+        enqueueRequest(async () => {
+          const responses = await mapWithConcurrency(
+            batch,
+            this.maxConcurrentRequests,
+            (item) => this.handleMessage(item)
+          );
+          const nonNull = responses.filter((r)                       => r !== null);
+          if (nonNull.length > 0) {
+            writePayload(nonNull, useContentLength);
+          }
+        });
         return;
       }
 
-      void this.handleMessage(parsed)
-        .then((response) => {
-          if (response !== null) {
-            writePayload(response, useContentLength);
-          }
-        })
-        .finally(done);
+      enqueueRequest(async () => {
+        const response = await this.handleMessage(parsed);
+        if (response !== null) {
+          writePayload(response, useContentLength);
+        }
+      });
     };
 
     const drainBuffer = ()       => {
-      while (buffer.length > 0) {
-        if (discardingOversizedLine) {
-          const nlIdx = buffer.indexOf(10);
-          if (nlIdx === -1) {
-            buffer = Buffer.alloc(0);
-            break;
-          }
-          discardingOversizedLine = false;
-          buffer = nlIdx + 1 >= buffer.length ? Buffer.alloc(0) : Buffer.from(buffer.subarray(nlIdx + 1));
+      while (queue.length > 0 && mode !== 'closed-framing-error') {
+        if (mode === 'discard-cl-body') {
+          const skipped = queue.discard(discardRemaining);
+          discardRemaining -= skipped;
+          if (discardRemaining > 0) break;
+          mode = 'idle';
           continue;
         }
 
-        let offset = 0;
-        while (offset < buffer.length && (buffer[offset] === 10 || buffer[offset] === 13)) {
-          offset++;
-        }
-        if (offset > 0) {
-          buffer = buffer.subarray(offset);
-          if (buffer.length === 0) break;
+        if (mode === 'discard-ndjson-line') {
+          const nlIdx = queue.indexOfByte(10);
+          if (nlIdx === -1) {
+            queue.clear();
+            break;
+          }
+          queue.discard(nlIdx + 1);
+          mode = 'idle';
+          continue;
         }
 
-        const probe = buffer.subarray(0, 16).toString('latin1').toLowerCase();
+        // Skip leading CR/LF between frames
+        let skipCount = 0;
+        while (skipCount < queue.length) {
+          const b = queue.peekByte(skipCount);
+          if (b === 10 || b === 13) {
+            skipCount += 1;
+          } else {
+            break;
+          }
+        }
+        if (skipCount > 0) {
+          queue.discard(skipCount);
+          if (queue.length === 0) break;
+        }
+
+        const probe = queue.peekBytes(16).toString('latin1').toLowerCase();
         if (probe.startsWith('content-length:') || probe.startsWith('content-type:')) {
-          const headerScan = buffer.subarray(0, Math.min(buffer.length, 16384)).toString('latin1');
+          const headerScan = queue.peekBytes(16384).toString('latin1');
           const sepMatch = /\r?\n\r?\n/.exec(headerScan);
           if (!sepMatch) {
-            if (buffer.length >= 16384) {
-              writePayload(
-                { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: header too large' } },
-                true
-              );
-              buffer = Buffer.alloc(0);
+            if (queue.length >= 16384) {
+              failUnrecoverableFraming('Invalid Request: header too large', true);
             }
             break;
           }
@@ -2317,62 +3327,68 @@ export class McpStdioServer {
           const headerText = headerScan.slice(0, sepIdx);
           const clMatches = [...headerText.matchAll(/^content-length:[ \t]*(\d+)[ \t]*\r?$/gim)];
           if (clMatches.length !== 1) {
-            writePayload(
-              { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: invalid Content-Length header' } },
-              true
-            );
-            buffer = buffer.subarray(sepIdx + sepLen);
-            continue;
+            // Cannot determine body byte length without a single valid Content-Length header
+            failUnrecoverableFraming('Invalid Request: invalid Content-Length header', true);
+            break;
           }
 
           const contentLength = Number(clMatches[0][1]);
-          if (!Number.isSafeInteger(contentLength) || contentLength < 0 || contentLength > MAX_FRAME_BYTES) {
-            writePayload(
-              { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: Content-Length out of bounds' } },
-              true
-            );
-            buffer = Buffer.alloc(0);
+          if (!Number.isSafeInteger(contentLength) || contentLength < 0 || contentLength > this.maxDiscardBytes) {
+            failUnrecoverableFraming('Invalid Request: Content-Length out of bounds', true);
             break;
           }
 
           const bodyStart = sepIdx + sepLen;
-          if (buffer.length < bodyStart + contentLength) {
+          if (contentLength > this.maxFrameBytes) {
+            // Discard exact declared byte count without corrupting subsequent frames
+            writePayload(
+              { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: Content-Length out of bounds' } },
+              true
+            );
+            queue.discard(bodyStart);
+            mode = 'discard-cl-body';
+            discardRemaining = contentLength;
+            continue;
+          }
+
+          if (queue.length < bodyStart + contentLength) {
             break;
           }
 
-          const bodyText = buffer.subarray(bodyStart, bodyStart + contentLength).toString('utf8');
-          buffer = buffer.subarray(bodyStart + contentLength);
+          queue.discard(bodyStart);
+          const bodyText = queue.consume(contentLength).toString('utf8');
           dispatchJsonText(bodyText, true);
           continue;
         }
 
         // Line-delimited JSON-RPC (NDJSON)
-        const newlineIdx = buffer.indexOf(10);
+        const newlineIdx = queue.indexOfByte(10);
         if (newlineIdx === -1) {
-          const pendingLen = buffer.length > 0 && buffer[buffer.length - 1] === 13 ? buffer.length - 1 : buffer.length;
-          if (pendingLen > MAX_FRAME_BYTES) {
+          const lastByte = queue.peekByte(queue.length - 1);
+          const pendingLen = lastByte === 13 ? queue.length - 1 : queue.length;
+          if (pendingLen > this.maxFrameBytes) {
             writePayload(
               { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: message too large' } },
               false
             );
-            discardingOversizedLine = true;
-            buffer = Buffer.alloc(0);
+            mode = 'discard-ndjson-line';
+            queue.clear();
           }
           break;
         }
 
-        const lineLen = newlineIdx > 0 && buffer[newlineIdx - 1] === 13 ? newlineIdx - 1 : newlineIdx;
-        if (lineLen > MAX_FRAME_BYTES) {
+        const prevByte = newlineIdx > 0 ? queue.peekByte(newlineIdx - 1) : -1;
+        const lineLen = prevByte === 13 ? newlineIdx - 1 : newlineIdx;
+        if (lineLen > this.maxFrameBytes) {
           writePayload(
             { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: message too large' } },
             false
           );
-          buffer = newlineIdx + 1 >= buffer.length ? Buffer.alloc(0) : Buffer.from(buffer.subarray(newlineIdx + 1));
+          queue.discard(newlineIdx + 1);
           continue;
         }
 
-        const lineText = buffer.subarray(0, newlineIdx).toString('utf8').trim();
-        buffer = buffer.subarray(newlineIdx + 1);
+        const lineText = queue.consume(newlineIdx + 1).toString('utf8').trim();
         if (lineText.length > 0) {
           dispatchJsonText(lineText, false);
         }
@@ -2380,27 +3396,46 @@ export class McpStdioServer {
     };
 
     input.on('data', (chunk                 ) => {
+      if (mode === 'closed-framing-error' || stdinEnded) return;
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-      buffer = buffer.length === 0 ? buf : Buffer.concat([buffer, buf]);
+      queue.push(buf);
       drainBuffer();
     });
 
     const handleClose = (flushTrailing         )       => {
-      if (this.stdinEnded) return;
-      const wasDiscarding = discardingOversizedLine;
-      discardingOversizedLine = false;
-      const remaining = flushTrailing && !wasDiscarding ? buffer.toString('utf8').trim() : '';
-      buffer = Buffer.alloc(0);
-      this.stdinEnded = true;
-      if (flushTrailing && remaining.length > 0) {
-        const lower = remaining.toLowerCase();
-        if (!lower.startsWith('content-length:') && !lower.startsWith('content-type:')) {
-          dispatchJsonText(remaining, false);
+      if (stdinEnded) return;
+      stdinEnded = true;
+      if (flushTrailing && mode === 'idle' && queue.length > 0) {
+        const probe = queue.peekBytes(16).toString('latin1').toLowerCase();
+        if (probe.startsWith('content-length:') || probe.startsWith('content-type:')) {
+          queue.clear();
+          writePayload(
+            {
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32700, message: 'Parse error: incomplete Content-Length frame at EOF' }
+            },
+            true
+          );
+        } else {
+          const remainingLen = queue.length;
+          if (remainingLen > this.maxFrameBytes) {
+            queue.clear();
+            writePayload(
+              { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: message too large' } },
+              false
+            );
+          } else {
+            const remaining = queue.consume(remainingLen).toString('utf8').trim();
+            if (remaining.length > 0) {
+              dispatchJsonText(remaining, false);
+            }
+          }
         }
+      } else {
+        queue.clear();
       }
-      if (this.inFlight === 0) {
-        triggerExit();
-      }
+      maybeFinish();
     };
 
     input.on('end', () => handleClose(true));
@@ -2430,37 +3465,205 @@ function formatCliHelp()         {
   ].join('\n');
 }
 
-function parseCliFlags(args          )                                                                                    {
-  const flags                                   = {};
+                       
+                                         
+               
+               
+ 
+
+                          
+                                     
+                         
+ 
+
+const SUBCOMMAND_SPECS                                 = {
+  list: {
+    flags: {
+      workspace: { type: 'string' },
+      'include-historical': { type: 'boolean' },
+      limit: { type: 'integer', min: 1, max: 100 },
+      json: { type: 'boolean' },
+      help: { type: 'boolean' }
+    },
+    maxPositionals: 0
+  },
+  snapshot: {
+    flags: {
+      swarm: { type: 'string' },
+      workspace: { type: 'string' },
+      tail: { type: 'integer', min: 1, max: 100 },
+      channel: { type: 'string' },
+      since: { type: 'integer', min: 0 },
+      json: { type: 'boolean' },
+      help: { type: 'boolean' }
+    },
+    maxPositionals: 0
+  },
+  transcript: {
+    flags: {
+      swarm: { type: 'string' },
+      workspace: { type: 'string' },
+      member: { type: 'string' },
+      'max-steps': { type: 'integer', min: 1, max: 100 },
+      json: { type: 'boolean' },
+      help: { type: 'boolean' }
+    },
+    maxPositionals: 1
+  },
+  audit: {
+    flags: {
+      swarm: { type: 'string' },
+      workspace: { type: 'string' },
+      'base-repo': { type: 'string' },
+      json: { type: 'boolean' },
+      help: { type: 'boolean' }
+    },
+    maxPositionals: 0
+  },
+  brief: {
+    flags: {
+      name: { type: 'string' },
+      goal: { type: 'string' },
+      owned: { type: 'string' },
+      model: { type: 'string' },
+      'workspace-mode': { type: 'string' },
+      reviewer: { type: 'string' },
+      'no-agy-fast': { type: 'boolean' },
+      'custom-rules': { type: 'string' },
+      json: { type: 'boolean' },
+      help: { type: 'boolean' }
+    },
+    maxPositionals: 0
+  }
+};
+
+function parseBooleanValue(flagName        , raw        )                                                              {
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'true') return { ok: true, value: true };
+  if (lower === 'false') return { ok: true, value: false };
+  return { ok: false, error: `Invalid boolean value "${raw}" for --${flagName}; expected true or false` };
+}
+
+function parseIntegerValue(
+  flagName        ,
+  raw        ,
+  spec             
+)                                                             {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    return { ok: false, error: `Invalid integer value "${raw}" for --${flagName}` };
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n)) {
+    return { ok: false, error: `Integer out of range "${raw}" for --${flagName}` };
+  }
+  if (spec.min !== undefined && n < spec.min) {
+    return { ok: false, error: `Flag --${flagName} must be >= ${spec.min} (got ${n})` };
+  }
+  if (spec.max !== undefined && n > spec.max) {
+    return { ok: false, error: `Flag --${flagName} must be <= ${spec.max} (got ${n})` };
+  }
+  return { ok: true, value: n };
+}
+
+function parseCliFlags(
+  subcommand        ,
+  args          
+)                                                                                             {
+  const spec = SUBCOMMAND_SPECS[subcommand];
+  const flags                                            = {};
   const positional           = [];
-  const booleanFlags = new Set(['json', 'include-historical', 'no-agy-fast', 'help', 'h']);
+  let onlyPositionals = false;
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
+    if (onlyPositionals) {
+      positional.push(token);
+      continue;
+    }
+    if (token === '--') {
+      onlyPositionals = true;
+      continue;
+    }
+    if (token === '-h') {
+      flags.help = true;
+      continue;
+    }
     if (token.startsWith('--')) {
       const eqIdx = token.indexOf('=');
-      if (eqIdx > 2) {
-        flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+      const hasEq = eqIdx > 2;
+      const key = hasEq ? token.slice(2, eqIdx) : token.slice(2);
+      const inlineVal = hasEq ? token.slice(eqIdx + 1) : undefined;
+      const flagSpec = spec.flags[key];
+      if (!flagSpec) {
+        return { flags, positional, error: `Unknown flag "--${key}" for subcommand "${subcommand}"` };
+      }
+
+      if (flagSpec.type === 'boolean') {
+        if (hasEq) {
+          const parsedBool = parseBooleanValue(key, inlineVal );
+          if (!parsedBool.ok) return { flags, positional, error: parsedBool.error };
+          flags[key] = parsedBool.value;
+        } else {
+          flags[key] = true;
+        }
         continue;
       }
-      const key = token.slice(2);
-      if (booleanFlags.has(key)) {
-        flags[key] = true;
+
+      let rawVal        ;
+      if (hasEq) {
+        rawVal = inlineVal ;
       } else {
         const next = args[i + 1];
         if (next === undefined || next.startsWith('--')) {
           return { flags, positional, error: `Flag --${key} requires a value` };
         }
-        flags[key] = next;
+        rawVal = next;
         i += 1;
       }
-    } else if (token === '-h') {
-      flags.help = true;
-    } else {
-      positional.push(token);
+
+      if (flagSpec.type === 'integer') {
+        const parsedInt = parseIntegerValue(key, rawVal, flagSpec);
+        if (!parsedInt.ok) return { flags, positional, error: parsedInt.error };
+        flags[key] = parsedInt.value;
+      } else {
+        flags[key] = rawVal;
+      }
+      continue;
     }
+
+    if (token.startsWith('-') && token.length > 1) {
+      return { flags, positional, error: `Unknown flag "${token}" for subcommand "${subcommand}"` };
+    }
+
+    positional.push(token);
   }
+
+  if (!flags.help && positional.length > spec.maxPositionals) {
+    return {
+      flags,
+      positional,
+      error: `Unexpected positional argument "${positional[spec.maxPositionals]}" for subcommand "${subcommand}"`
+    };
+  }
+
   return { flags, positional };
+}
+
+function resolveCliPath(raw                    , cwd        )                     {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (
+    /^file:/i.test(trimmed) ||
+    trimmed.startsWith('\\\\') ||
+    trimmed.startsWith('//') ||
+    /^\/[A-Za-z]:[\\/]/.test(trimmed) ||
+    path.isAbsolute(trimmed)
+  ) {
+    return trimmed;
+  }
+  return path.resolve(cwd, trimmed);
 }
 
 function formatHumanCliOutput(subcommand        , result            )         {
@@ -2548,11 +3751,12 @@ function formatHumanCliOutput(subcommand        , result            )         {
 
 export async function runCli(
   argv          ,
-  io                                                             
+  io                                                                           
 )                  {
   const stdout = io?.stdout ?? process.stdout;
   const stderr = io?.stderr ?? process.stderr;
   const homeDir = io?.homeDir;
+  const cwd = io?.cwd ?? process.cwd();
 
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h' || argv[0] === 'help') {
     stdout.write(`${formatCliHelp()}\n`);
@@ -2560,7 +3764,12 @@ export async function runCli(
   }
 
   const subcommand = argv[0];
-  const parsed = parseCliFlags(argv.slice(1));
+  if (!Object.prototype.hasOwnProperty.call(SUBCOMMAND_SPECS, subcommand)) {
+    stderr.write(`Error: Unknown --cli subcommand "${subcommand}". Run with --cli --help for usage.\n`);
+    return 1;
+  }
+
+  const parsed = parseCliFlags(subcommand, argv.slice(1));
   if (parsed.error) {
     stderr.write(`Error: ${parsed.error}\n`);
     return 1;
@@ -2574,18 +3783,17 @@ export async function runCli(
   const asJson = flags.json === true;
   const strFlag = (k        )                     =>
     typeof flags[k] === 'string' ? (flags[k]          ) : undefined;
-  const numFlag = (k        )                     => {
-    const raw = strFlag(k);
-    if (raw === undefined) return undefined;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : undefined;
-  };
+  const numFlag = (k        )                     =>
+    typeof flags[k] === 'number' && Number.isFinite(flags[k]          ) ? (flags[k]          ) : undefined;
+
+  const resolvedWorkspace = resolveCliPath(strFlag('workspace'), cwd);
+  const resolvedBaseRepo = resolveCliPath(strFlag('base-repo'), cwd);
 
   let result            ;
   if (subcommand === 'list') {
     result = await runSwarmList(
       {
-        workspacePath: strFlag('workspace'),
+        workspacePath: resolvedWorkspace,
         includeHistorical: flags['include-historical'] === true,
         limit: numFlag('limit')
       },
@@ -2595,7 +3803,7 @@ export async function runCli(
     result = await runSwarmSnapshot(
       {
         swarmId: strFlag('swarm'),
-        workspacePath: strFlag('workspace'),
+        workspacePath: resolvedWorkspace,
         tailMessages: numFlag('tail'),
         channel: strFlag('channel'),
         sinceSeq: numFlag('since')
@@ -2606,7 +3814,7 @@ export async function runCli(
     result = await runSwarmWorkerTranscript(
       {
         swarmId: strFlag('swarm'),
-        workspacePath: strFlag('workspace'),
+        workspacePath: resolvedWorkspace,
         memberName: strFlag('member') ?? parsed.positional[0] ?? '',
         maxSteps: numFlag('max-steps')
       },
@@ -2616,12 +3824,12 @@ export async function runCli(
     result = await runSwarmWorktreeAudit(
       {
         swarmId: strFlag('swarm'),
-        workspacePath: strFlag('workspace'),
-        baseRepoPath: strFlag('base-repo')
+        workspacePath: resolvedWorkspace,
+        baseRepoPath: resolvedBaseRepo
       },
       homeDir
     );
-  } else if (subcommand === 'brief') {
+  } else {
     const ownedRaw = strFlag('owned');
     const ownedPaths = ownedRaw
       ? ownedRaw
@@ -2642,9 +3850,6 @@ export async function runCli(
       },
       homeDir
     );
-  } else {
-    stderr.write(`Error: Unknown --cli subcommand "${subcommand}". Run with --cli --help for usage.\n`);
-    return 1;
   }
 
   if (result.isError) {
@@ -2689,8 +3894,8 @@ function isDirectExecution()          {
   }
 }
 
-function main()       {
-  const args = process.argv.slice(2);
+export function main(cliArgs           )       {
+  const args = cliArgs ?? process.argv.slice(2);
   if (args[0] === '--cli') {
     void runCli(args.slice(1))
       .then((code) => {
@@ -2718,10 +3923,15 @@ function main()       {
   const flushAndExit = ()       => {
     if (flushing) return;
     flushing = true;
-    const timer = setTimeout(exitNow, 150)                                     ;
-    timer.unref?.();
+    const stdoutState = process.stdout                                                               ;
     try {
-      process.stdout.end(exitNow);
+      if (stdoutState.writableEnded || stdoutState.destroyed) {
+        exitNow();
+        return;
+      }
+      process.stdout.end(() => {
+        exitNow();
+      });
     } catch {
       exitNow();
     }

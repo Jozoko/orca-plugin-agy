@@ -81,6 +81,9 @@ describe('paths: cross-platform URI normalization, containment & discovery', () 
     assert.equal(isSafeConversationId('../escape'), false);
     assert.equal(isSafeConversationId('a/b'), false);
     assert.equal(isSafeConversationId('a\\b'), false);
+    assert.equal(isSafeConversationId('conv:stream'), false);
+    assert.equal(fileUriToFsPath('file://fileserver/share/repo'), '//fileserver/share/repo');
+    assert.equal(normalizeFsPath('file://fileserver/share/repo/'), '//fileserver/share/repo');
   });
 
   it('matches exact and contained workspace paths without prefix false positives', () => {
@@ -283,7 +286,8 @@ describe('SwarmStore: discovery, incremental board.jsonl, transcripts, hierarchy
       const store = new SwarmStore({ homeDir });
       const swarms = await store.scanSwarms({ workspacePath: 'H:\\work\\demo-repo' });
       assert.equal(swarms.length, 1);
-      assert.equal(swarms[0].id, coordId);
+      assert.equal(swarms[0].id, `antigravity-cli:${coordId}`);
+      assert.equal(swarms[0].coordinatorConversationId, coordId);
       assert.equal(swarms[0].title, 'Incremental Board Test Swarm');
       assert.equal(swarms[0].remote?.isRemote, true);
       assert.equal(swarms[0].remote?.backend, 'postgres');
@@ -1019,5 +1023,495 @@ describe('SwarmStore: discovery, incremental board.jsonl, transcripts, hierarchy
     assert.equal(parseBoardPostRecord({ agent: 'a', text: 'missing seq' }), null);
     assert.equal(sanitizeNarratorViewData('not-an-object'), null);
     assert.equal(sanitizeNarratorViewData([]), null);
+  });
+
+  test('P1 #4: separates requested desired_state from confirmed phase and enforces transcript confidence for canResumeSafely', async () => {
+    await withTempHome(async (homeDir, appDir) => {
+      const coordId = 'swarm-p1-4';
+      const swarmDir = path.join(appDir, 'brain', coordId, '.system_generated', 'swarm');
+
+      await writeJson(path.join(swarmDir, 'members.json'), {
+        title: 'Resume Safety & Confidence Test',
+        members: {
+          coordinator: {
+            conversation_id: coordId,
+            role: 'coordinator',
+            phase: 'WAITING',
+            killed: false,
+          },
+          'stopping-running': {
+            conversation_id: 'conv-stopping-running',
+            role: 'worker',
+            phase: 'RUNNING',
+            desired_state: 'STOPPED',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          'confirmed-stopped': {
+            conversation_id: 'conv-confirmed-stopped',
+            role: 'worker',
+            phase: 'STOPPED',
+            killed: false,
+          },
+          'starting-from-stopped': {
+            conversation_id: 'conv-starting-stopped',
+            role: 'worker',
+            phase: 'STOPPED',
+            desired_state: 'RUNNING',
+            killed: false,
+          },
+          'running-parked': {
+            conversation_id: 'conv-running-parked',
+            role: 'worker',
+            phase: 'RUNNING',
+            killed: false,
+          },
+          'waiting-confirmed': {
+            conversation_id: 'conv-waiting-confirmed',
+            role: 'worker',
+            phase: 'WAITING',
+            killed: false,
+          },
+          'missing-transcript': {
+            conversation_id: 'conv-missing',
+            role: 'worker',
+            phase: 'WAITING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          'corrupt-tail': {
+            conversation_id: 'conv-corrupt-tail',
+            role: 'worker',
+            phase: 'WAITING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+        },
+      });
+
+      await writeJsonl(path.join(swarmDir, 'board.jsonl'), [
+        { seq: 1, agent: 'coordinator', text: '@all begin', time: '2026-11-27 22:00:00' },
+      ]);
+
+      // stopping-running has a waiting transcript, yet phase=RUNNING & desired_state=STOPPED -> MUST stay working & NOT resumable
+      await writeJsonl(
+        path.join(appDir, 'brain', 'conv-stopping-running', '.system_generated', 'logs', 'transcript.jsonl'),
+        [
+          {
+            step_index: 0,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: 'Finishing up',
+          },
+        ],
+      );
+
+      // running-parked has phase=RUNNING + swarm_wait DONE -> status waiting, confidence confirmed, canResumeSafely FALSE (phase is RUNNING)
+      await writeJsonl(
+        path.join(appDir, 'brain', 'conv-running-parked', '.system_generated', 'logs', 'transcript.jsonl'),
+        [
+          {
+            step_index: 0,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            tool_calls: [{ name: 'swarm_wait', args: { since: '1' } }],
+          },
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'GENERIC',
+            status: 'DONE',
+            tool_name: 'swarm_wait',
+            content: 'Waiting for messages',
+          },
+        ],
+      );
+
+      // waiting-confirmed has phase=WAITING + conclusive swarm_wait DONE -> canResumeSafely TRUE
+      await writeJsonl(
+        path.join(appDir, 'brain', 'conv-waiting-confirmed', '.system_generated', 'logs', 'transcript.jsonl'),
+        [
+          {
+            step_index: 0,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            tool_calls: [{ name: 'swarm_wait', args: { since: '1' } }],
+          },
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'GENERIC',
+            status: 'DONE',
+            tool_name: 'swarm_wait',
+            content: 'Waiting for messages',
+          },
+        ],
+      );
+
+      // corrupt-tail ends with a valid waiting turn FOLLOWED by an unparseable/mid-write final JSONL line
+      const corruptPath = path.join(
+        appDir,
+        'brain',
+        'conv-corrupt-tail',
+        '.system_generated',
+        'logs',
+        'transcript.jsonl',
+      );
+      await fs.mkdir(path.dirname(corruptPath), { recursive: true });
+      await fs.writeFile(
+        corruptPath,
+        `${JSON.stringify({ step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'done' })}\n{"step_index":1,"type":"PLANNER_RESPONSE","content":"half-written`,
+        'utf8',
+      );
+
+      const store = new SwarmStore({ homeDir });
+      const snap = must(await store.getSnapshot(coordId), 'snap');
+      const byName = new Map(snap.members.map((m) => [m.name, m]));
+
+      const stopping = must(byName.get('stopping-running'));
+      assert.equal(stopping.status, 'working');
+      assert.equal(stopping.canResumeSafely, false);
+
+      const stopped = must(byName.get('confirmed-stopped'));
+      assert.equal(stopped.status, 'stopped');
+      assert.equal(stopped.statusConfidence, 'confirmed');
+      assert.equal(stopped.canResumeSafely, true);
+
+      const starting = must(byName.get('starting-from-stopped'));
+      assert.equal(starting.status, 'stopped');
+      assert.equal(starting.canResumeSafely, false);
+
+      const runningParked = must(byName.get('running-parked'));
+      assert.equal(runningParked.status, 'waiting');
+      assert.equal(runningParked.statusConfidence, 'confirmed');
+      assert.equal(runningParked.canResumeSafely, false);
+
+      const waitingConfirmed = must(byName.get('waiting-confirmed'));
+      assert.equal(waitingConfirmed.status, 'waiting');
+      assert.equal(waitingConfirmed.statusConfidence, 'confirmed');
+      assert.equal(waitingConfirmed.canResumeSafely, true);
+
+      const missing = must(byName.get('missing-transcript'));
+      assert.equal(missing.statusConfidence, 'unknown');
+      assert.equal(missing.canResumeSafely, false);
+
+      const corrupt = must(byName.get('corrupt-tail'));
+      assert.equal(corrupt.status, 'working');
+      assert.equal(corrupt.statusConfidence, 'unknown');
+      assert.equal(corrupt.canResumeSafely, false);
+
+      const tRes = must(await store.getMemberTranscript(coordId, 'corrupt-tail'), 'tRes');
+      assert.equal(tRes.statusConfidence, 'unknown');
+      assert.equal(tRes.canResumeSafely, false);
+    });
+  });
+
+  test('P1 #7: bounds getSnapshot to default 200 messages / 180KB UTF-8, supports beforeSeq/sinceSeq pagination, and incrementally caches scanSwarms', async () => {
+    await withTempHome(async (homeDir, appDir) => {
+      const coordId = 'swarm-bounded';
+      const swarmDir = path.join(appDir, 'brain', coordId, '.system_generated', 'swarm');
+
+      await writeJson(path.join(swarmDir, 'members.json'), {
+        title: 'Large Board Swarm',
+        members: {
+          coordinator: { conversation_id: coordId, role: 'coordinator', phase: 'STOPPED', killed: false },
+        },
+      });
+
+      const rows: unknown[] = [];
+      for (let i = 1; i <= 260; i += 1) {
+        rows.push({
+          seq: i,
+          agent: 'coordinator',
+          text: `Message #${i}: ${'Я'.repeat(700)}`, // ~1400 UTF-8 bytes each -> >360KB total
+          time: '2026-11-27 22:00:00',
+        });
+      }
+      await writeJsonl(path.join(swarmDir, 'board.jsonl'), rows);
+
+      const store = new SwarmStore({ homeDir });
+
+      // Default snapshot stays <= 200 posts AND <= 180_000 UTF-8 bytes
+      const snapDefault = must(await store.getSnapshot(coordId), 'snapDefault');
+      assert.equal(snapDefault.totalPosts, 260);
+      assert.equal(snapDefault.totalMessages, 260);
+      assert.equal(snapDefault.hasOlderMessages, true);
+      assert.ok(snapDefault.posts.length > 0 && snapDefault.posts.length <= 200);
+      assert.equal(snapDefault.posts[snapDefault.posts.length - 1].seq, 260);
+      const defaultBytes = Buffer.byteLength(JSON.stringify(snapDefault), 'utf8');
+      assert.ok(defaultBytes <= 180_000, `Expected <= 180000 bytes, got ${defaultBytes}`);
+
+      // Paginate backwards using beforeSeq
+      const oldestFirstPage = snapDefault.posts[0].seq;
+      const snapOlder = must(
+        await store.getSnapshot(coordId, { beforeSeq: oldestFirstPage, tailMessages: 20 }),
+        'snapOlder',
+      );
+      assert.equal(snapOlder.posts.length, 20);
+      assert.equal(snapOlder.posts[snapOlder.posts.length - 1].seq, oldestFirstPage - 1);
+      assert.equal(snapOlder.hasOlderMessages, snapOlder.posts[0].seq > 1);
+
+      // Tight maxBytes budget handles oversized payload cleanly without breaking UTF-8/surrogates
+      const snapTight = must(await store.getSnapshot(coordId, { maxBytes: 10_000 }), 'snapTight');
+      assert.ok(Buffer.byteLength(JSON.stringify(snapTight), 'utf8') <= 10_000);
+      assert.equal(snapTight.hasOlderMessages, true);
+
+      // Incremental scanSwarms cache: second call returns identical cached summary and reflects subsequent board append
+      const scan1 = await store.scanSwarms();
+      assert.equal(scan1.length, 1);
+      assert.equal(scan1[0].headSeq, 260);
+      const scan2 = await store.scanSwarms();
+      assert.strictEqual(scan2[0], scan1[0], 'Expected unchanged historical swarm summary to hit incremental cache');
+
+      // Append a new board message -> cache invalidates automatically
+      await appendJsonl(path.join(swarmDir, 'board.jsonl'), [
+        { seq: 261, agent: 'coordinator', text: 'Fresh post', time: '2026-11-27 22:05:00' },
+      ]);
+      const scan3 = await store.scanSwarms();
+      assert.equal(scan3[0].headSeq, 261);
+    });
+  });
+
+  test('P1 #8 & P2 #20: enforces opaque composite swarmId, disambiguates duplicate roots, rejects raw paths, and blocks symlink/junction escapes', async () => {
+    await withTempHome(async (homeDir, cliDir) => {
+      const ideDir = path.join(homeDir, '.gemini', 'antigravity');
+      await fs.mkdir(path.join(ideDir, 'brain'), { recursive: true });
+
+      const dupConvId = 'shared-conv-id';
+      const uniqueConvId = 'only-in-cli';
+      const cliSwarmDir = path.join(cliDir, 'brain', dupConvId, '.system_generated', 'swarm');
+      const ideSwarmDir = path.join(ideDir, 'brain', dupConvId, '.system_generated', 'swarm');
+      const uniqueSwarmDir = path.join(cliDir, 'brain', uniqueConvId, '.system_generated', 'swarm');
+
+      await writeJson(path.join(cliSwarmDir, 'members.json'), {
+        title: 'CLI Root Swarm',
+        members: { coordinator: { conversation_id: dupConvId, role: 'coordinator', phase: 'RUNNING' } },
+      });
+      await writeJson(path.join(ideSwarmDir, 'members.json'), {
+        title: 'IDE Root Swarm',
+        members: { coordinator: { conversation_id: dupConvId, role: 'coordinator', phase: 'RUNNING' } },
+      });
+      await writeJson(path.join(uniqueSwarmDir, 'members.json'), {
+        title: 'Unique CLI Swarm',
+        members: {
+          coordinator: { conversation_id: uniqueConvId, role: 'coordinator', phase: 'RUNNING' },
+          narrator: { conversation_id: 'conv-narr-esc', role: 'worker', phase: 'RUNNING' },
+          worker: { conversation_id: 'conv-work-esc', role: 'worker', phase: 'RUNNING' },
+        },
+      });
+
+      // Create outside secret directories and link them via directory junctions (works on unprivileged Windows + POSIX)
+      const outsideRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-outside-secret-'));
+      try {
+        const outsideSwarmConv = path.join(outsideRoot, 'outside-conv');
+        await writeJson(path.join(outsideSwarmConv, '.system_generated', 'swarm', 'members.json'), {
+          title: 'ESCAPED SWARM',
+          members: { coordinator: { conversation_id: 'escaped-conv', role: 'coordinator' } },
+        });
+        const outsideNarratorView = path.join(outsideRoot, 'outside-narrator-view');
+        await writeJson(path.join(outsideNarratorView, 'view.json'), {
+          headline: 'LEAKED OUTSIDE SECRET',
+          phase: 'leaked',
+        });
+        const outsideWorkerLogs = path.join(outsideRoot, 'outside-logs');
+        await writeJsonl(path.join(outsideWorkerLogs, 'transcript.jsonl'), [
+          { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'LEAKED TRANSCRIPT' },
+        ]);
+
+        const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+        await fs.symlink(outsideSwarmConv, path.join(cliDir, 'brain', 'escaped-conv'), linkType);
+        await fs.mkdir(path.join(cliDir, 'brain', 'conv-narr-esc'), { recursive: true });
+        await fs.symlink(
+          outsideNarratorView,
+          path.join(cliDir, 'brain', 'conv-narr-esc', 'swarm_view'),
+          linkType,
+        );
+        await fs.mkdir(path.join(cliDir, 'brain', 'conv-work-esc', '.system_generated'), {
+          recursive: true,
+        });
+        await fs.symlink(
+          outsideWorkerLogs,
+          path.join(cliDir, 'brain', 'conv-work-esc', '.system_generated', 'logs'),
+          linkType,
+        );
+
+        const store = new SwarmStore({ homeDir });
+        const summaries = await store.scanSwarms();
+        const ids = summaries.map((s) => s.id).sort();
+
+        // Both duplicate-root swarms discovered under distinct composite IDs; escaped symlink swarm excluded!
+        assert.deepEqual(ids, [
+          `antigravity-cli:${uniqueConvId}`,
+          `antigravity-cli:${dupConvId}`,
+          `antigravity:${dupConvId}`,
+        ]);
+
+        // Ambiguous bare ID rejected; composite IDs resolve to their exact roots
+        assert.equal(await store.getSnapshot(dupConvId), null);
+        assert.equal(await store.getMemberTranscript(dupConvId, 'coordinator'), null);
+        assert.equal(
+          must(await store.getSnapshot(`antigravity-cli:${dupConvId}`)).summary.title,
+          'CLI Root Swarm',
+        );
+        assert.equal(
+          must(await store.getSnapshot(`antigravity:${dupConvId}`)).summary.title,
+          'IDE Root Swarm',
+        );
+
+        // Unambiguous bare ID still resolves cleanly
+        const uniqueSnap = must(await store.getSnapshot(uniqueConvId), 'uniqueSnap');
+        assert.equal(uniqueSnap.summary.id, `antigravity-cli:${uniqueConvId}`);
+
+        // Escaped narrator fallback view.json and escaped worker transcript.jsonl are BLOCKED!
+        assert.equal(uniqueSnap.narrator.view, null);
+        assert.equal(uniqueSnap.narrator.sourceDir, null);
+        const escWorker = must(uniqueSnap.members.find((m) => m.name === 'worker'));
+        assert.equal(escWorker.steps, 0);
+        assert.equal(escWorker.statusConfidence, 'unknown');
+        assert.equal(escWorker.canResumeSafely, false);
+
+        const escTranscript = must(await store.getMemberTranscript(uniqueConvId, 'worker'));
+        assert.equal(escTranscript.exists, false);
+
+        // Escaped swarm cannot be resolved even by composite ID
+        assert.equal(await store.getSnapshot('antigravity-cli:escaped-conv'), null);
+
+        // Raw filesystem paths are REJECTED by getSnapshot/getMemberTranscript, but allowed via explicit internal helper
+        assert.equal(await store.getSnapshot(cliSwarmDir), null);
+        assert.equal(await store.getMemberTranscript(cliSwarmDir, 'coordinator'), null);
+        const directSnap = must(await store.getSnapshotFromDir(cliSwarmDir), 'directSnap');
+        assert.equal(directSnap.summary.title, 'CLI Root Swarm');
+        const directTr = must(
+          await store.getMemberTranscriptFromDir(cliSwarmDir, 'coordinator'),
+          'directTr',
+        );
+        assert.equal(directTr.memberName, 'coordinator');
+      } finally {
+        await fs.rm(outsideRoot, { recursive: true, force: true });
+      }
+    });
+  });
+
+  test('P2 #10 & P2 #16: handles duplicate seq (1,1,2), split 2/3/4-byte UTF-8 appends, concurrent snapshots, exact LF transcript boundary, and oversized final record', async () => {
+    await withTempHome(async (homeDir, appDir) => {
+      const coordId = 'swarm-p2-16';
+      const swarmDir = path.join(appDir, 'brain', coordId, '.system_generated', 'swarm');
+      const boardPath = path.join(swarmDir, 'board.jsonl');
+
+      await writeJson(path.join(swarmDir, 'members.json'), {
+        title: 'Board & Transcript Edge Cases',
+        members: {
+          coordinator: { conversation_id: coordId, role: 'coordinator', phase: 'WAITING', killed: false },
+          'lf-aligned': { conversation_id: 'conv-lf', role: 'worker', phase: 'WAITING', killed: false },
+          'giant-last': { conversation_id: 'conv-giant', role: 'worker', phase: 'WAITING', killed: false },
+        },
+      });
+
+      // Static board with embedded duplicate seq 1, 1, 2 -> MUST NOT abort and drop post 2!
+      await writeJsonl(boardPath, [
+        { seq: 1, agent: 'coordinator', text: 'first v1', time: '2026-11-27 22:00:00' },
+        { seq: 1, agent: 'coordinator', text: 'first v2 replaced', time: '2026-11-27 22:00:01' },
+        { seq: 2, agent: 'coordinator', text: 'second post must survive', time: '2026-11-27 22:00:02' },
+      ]);
+
+      // Exact LF-aligned transcript window: craft file where (size - tailBytes) lands right after '\n'
+      const tailWindow = 512;
+      const lfPath = path.join(appDir, 'brain', 'conv-lf', '.system_generated', 'logs', 'transcript.jsonl');
+      await fs.mkdir(path.dirname(lfPath), { recursive: true });
+      const tailRecord = `${JSON.stringify({
+        step_index: 10,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'Exact LF boundary record',
+      })}\n`;
+      const tailRecordBytes = Buffer.byteLength(tailRecord, 'utf8');
+      // Add a second line so total tail section equals EXACTLY `tailWindow` bytes
+      const padNeeded = tailWindow - tailRecordBytes;
+      const fillerTemplate = (n: number) =>
+        `${JSON.stringify({ step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'x'.repeat(n) })}\n`;
+      const baseFillerLen = Buffer.byteLength(fillerTemplate(0), 'utf8');
+      const secondLine = fillerTemplate(padNeeded - baseFillerLen);
+      assert.equal(Buffer.byteLength(tailRecord + secondLine, 'utf8'), tailWindow);
+      const prefixLine = `${JSON.stringify({ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'prefix '.repeat(40) })}\n`;
+      await fs.writeFile(lfPath, prefixLine + tailRecord + secondLine, 'utf8');
+
+      // Oversized final record (> tailWindow bytes with no trailing complete JSON inside tail) -> statusConfidence unknown
+      const giantPath = path.join(appDir, 'brain', 'conv-giant', '.system_generated', 'logs', 'transcript.jsonl');
+      await fs.mkdir(path.dirname(giantPath), { recursive: true });
+      const giantLine = `${JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'G'.repeat(tailWindow * 3),
+      })}\n`;
+      await fs.writeFile(
+        giantPath,
+        `${JSON.stringify({ step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'earlier' })}\n${giantLine}`,
+        'utf8',
+      );
+
+      const store = new SwarmStore({ homeDir, transcriptTailBytes: tailWindow });
+      const snap1 = must(await store.getSnapshot(coordId), 'snap1');
+
+      // Duplicate seq 1, 1, 2 preserved post 2!
+      assert.equal(snap1.boardHeadSeq, 2);
+      assert.deepEqual(
+        snap1.posts.map((p) => ({ seq: p.seq, text: p.text })),
+        [
+          { seq: 1, text: 'first v2 replaced' },
+          { seq: 2, text: 'second post must survive' },
+        ],
+      );
+
+      // Exact LF-aligned tail record was NOT skipped -> PLANNER_RESPONSE found -> confirmed!
+      const lfMember = must(snap1.members.find((m) => m.name === 'lf-aligned'));
+      assert.equal(lfMember.status, 'waiting');
+      assert.equal(lfMember.statusConfidence, 'confirmed');
+      assert.equal(lfMember.canResumeSafely, true);
+      assert.equal(lfMember.activity, 'Exact LF boundary record');
+
+      // Oversized final record marks statusConfidence: unknown and canResumeSafely: false
+      const giantMember = must(snap1.members.find((m) => m.name === 'giant-last'));
+      assert.equal(giantMember.status, 'working');
+      assert.equal(giantMember.statusConfidence, 'unknown');
+      assert.equal(giantMember.canResumeSafely, false);
+
+      // Split 2-byte (Привет), 3-byte (—日本語), and 4-byte (🚀🎉) UTF-8 across raw byte appends
+      const multiByteLine = Buffer.from(
+        `${JSON.stringify({ seq: 3, agent: 'coordinator', text: 'Привет — 日本語 🚀🎉', time: '2026-11-27 22:00:03' })}\n`,
+        'utf8',
+      );
+      for (let i = 0; i < multiByteLine.length; i += 3) {
+        await fs.appendFile(boardPath, multiByteLine.subarray(i, Math.min(i + 3, multiByteLine.length)));
+        await store.getSnapshot(coordId);
+      }
+      const snapUtf8 = must(await store.getSnapshot(coordId), 'snapUtf8');
+      assert.equal(snapUtf8.boardHeadSeq, 3);
+      assert.equal(snapUtf8.posts[2].text, 'Привет — 日本語 🚀🎉');
+
+      // Concurrent getSnapshot calls serialized cleanly via per-file lock without races/duplicates
+      await appendJsonl(boardPath, [
+        { seq: 4, agent: 'coordinator', text: 'concurrent #4', time: '2026-11-27 22:00:04' },
+        { seq: 4, agent: 'coordinator', text: 'concurrent #4 dup', time: '2026-11-27 22:00:04' },
+        { seq: 5, agent: 'coordinator', text: 'concurrent #5', time: '2026-11-27 22:00:05' },
+      ]);
+      const concurrent = await Promise.all(
+        Array.from({ length: 10 }, () => store.getSnapshot(coordId)),
+      );
+      for (const s of concurrent) {
+        const res = must(s, 'concurrent snap');
+        assert.equal(res.boardHeadSeq, 5);
+        assert.deepEqual(
+          res.posts.map((p) => p.seq),
+          [1, 2, 3, 4, 5],
+        );
+        assert.equal(res.posts[3].text, 'concurrent #4 dup');
+      }
+    });
   });
 });

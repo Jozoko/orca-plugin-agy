@@ -38,6 +38,7 @@ export interface SwarmMemberCounts {
 
 export interface SwarmSummary {
   id: string
+  coordinatorConversationId?: string | null
   title: string
   appDir?: string
   workspacePaths: string[]
@@ -64,6 +65,8 @@ export interface WorktreeStatusView {
   behindCount: number
   changedFiles: string[]
   unmergedRisk: boolean
+  statusVerified?: boolean
+  ancestryVerified?: boolean
   collisions: string[]
   error?: string | null
 }
@@ -93,6 +96,8 @@ export interface SwarmMemberView {
   workspaceMode: WorkspaceMode
   workspacePath: string | null
   status: SwarmMemberStatus
+  statusConfidence?: 'confirmed' | 'inferred' | 'unknown'
+  canResumeSafely?: boolean
   phase?: string | null
   desiredState?: string | null
   wakeMode?: string | null
@@ -251,6 +256,7 @@ export interface NarratorOverviewData {
 
 export interface SwarmSnapshotView {
   id: string
+  coordinatorConversationId?: string | null
   title: string
   appDir?: string
   workspacePaths: string[]
@@ -261,6 +267,8 @@ export interface SwarmSnapshotView {
   channels: string[]
   members: SwarmMemberView[]
   posts: BoardPostView[]
+  totalMessages?: number
+  hasOlderMessages?: boolean
   edges: MentionEdge[]
   attention: SystemAttentionItem[]
   overview: NarratorOverviewData | null
@@ -287,6 +295,8 @@ export interface PanelViewState {
   coordinatorTerminalId: string | null
   settings: PluginSettingsView
   refreshedAt: number
+  loading?: boolean
+  loadError?: string | null
 }
 
 export interface TranscriptStepView {
@@ -305,6 +315,8 @@ export interface MemberInspectionResult {
   memberName: string
   conversationId: string
   status: SwarmMemberStatus
+  statusConfidence?: 'confirmed' | 'inferred' | 'unknown'
+  canResumeSafely?: boolean
   model: string | null
   workspaceMode: WorkspaceMode
   workspacePath: string | null
@@ -345,17 +357,22 @@ export interface OpenWorkerTerminalOutput {
   message: string
 }
 
+export type TerminalSendStatus = 'sent' | 'inserted' | 'launched' | 'partial_refused'
+
 export interface SendCoordinatorPromptOutput {
   ok: boolean
   terminalId?: string
   sent: boolean
   focused: boolean
+  status?: TerminalSendStatus
+  error?: string
   message: string
 }
 
 export interface WorktreeTerminalOutput {
   ok: boolean
   terminalId?: string
+  error?: string
   message: string
 }
 
@@ -386,6 +403,8 @@ export interface LaunchPresetOutput {
   terminalId?: string
   prompt: string
   sent: boolean
+  status?: TerminalSendStatus
+  error?: string
   message: string
 }
 
@@ -395,6 +414,7 @@ export interface LaunchCodexReviewOutput {
   command: string
   model: string
   effort: string
+  error?: string
   message: string
 }
 
@@ -402,57 +422,83 @@ declare module 'orca' {
   interface PluginRequests {
     /** Fetch current workspace/global swarm state, snapshot, worktree audit, and settings. */
     'swarm.getState': {
-      input: { force?: boolean; scope?: SwarmScope; swarmId?: string | null } | undefined
+      input:
+        | {
+            force?: boolean
+            scope?: SwarmScope
+            swarmId?: string | null
+            locale?: Locale
+            beforeSeq?: number
+            sinceSeq?: number
+          }
+        | undefined
       output: PanelViewState
     }
     /** Switch between focused-workspace swarms and all active swarms across workspaces. */
     'swarm.setScope': {
-      input: { scope: SwarmScope }
+      input: { scope: SwarmScope; locale?: Locale }
       output: PanelViewState
     }
     /** Select a specific swarm conversation by ID (or null for automatic latest). */
     'swarm.selectSwarm': {
-      input: { swarmId: string | null }
+      input: { swarmId: string | null; locale?: Locale }
       output: PanelViewState
     }
     /** Inspect a swarm member's recent transcript steps, errors, board posts, and worktree status. */
     'swarm.inspectMember': {
-      input: { swarmId?: string; memberName: string; maxSteps?: number }
+      input: { swarmId?: string; memberName: string; maxSteps?: number; locale?: Locale }
       output: MemberInspectionResult
     }
     /** Resume an idle/stopped/waiting swarm member in an Orca terminal (`agy -r`); refuses while `working`. */
     'swarm.openWorkerTerminal': {
-      input: { swarmId?: string; memberName: string; force?: boolean }
+      input: { swarmId?: string; memberName: string; force?: boolean; locale?: Locale }
       output: OpenWorkerTerminalOutput
     }
     /** Send or paste a prompt into the coordinator's Orca terminal. */
     'swarm.sendCoordinatorPrompt': {
-      input: { swarmId?: string; prompt: string; autoSend?: boolean }
+      input: { swarmId?: string; prompt: string; autoSend?: boolean; locale?: Locale }
       output: SendCoordinatorPromptOutput
     }
     /** Compute combined committed + working-tree diff for a member's `share`/`branch` worktree. */
     'swarm.worktreeDiff': {
-      input: { swarmId?: string; memberName: string; maxChars?: number }
+      input: { swarmId?: string; memberName: string; maxChars?: number; locale?: Locale }
       output: WorktreeDiffResult
     }
     /** Open a shell terminal located inside a member's `share`/`branch` worktree directory. */
     'swarm.worktreeTerminal': {
-      input: { swarmId?: string; memberName: string }
+      input: { swarmId?: string; memberName: string; locale?: Locale }
       output: WorktreeTerminalOutput
     }
     /** Safely merge or cherry-pick a member's clean `share`/`branch` commits into the base workspace. */
     'swarm.worktreeLand': {
-      input: { swarmId?: string; memberName: string; mode: 'merge' | 'cherry-pick' }
+      input: {
+        swarmId?: string
+        memberName: string
+        mode: 'merge' | 'cherry-pick'
+        locale?: Locale
+      }
       output: WorktreeLandOutput
     }
     /** Promote a member's ephemeral `share`/`branch` worktree branch into a managed Orca workspace. */
     'swarm.worktreePromote': {
-      input: { swarmId?: string; memberName: string; name?: string; open?: boolean }
+      input: {
+        swarmId?: string
+        memberName: string
+        name?: string
+        open?: boolean
+        locale?: Locale
+      }
       output: WorktreePromoteOutput
     }
     /** Open a workspace or worktree file in Orca's editor tab. */
     'swarm.openFile': {
-      input: { path: string; workspaceId?: string; swarmId?: string; memberName?: string }
+      input: {
+        path: string
+        workspaceId?: string
+        swarmId?: string
+        memberName?: string
+        locale?: Locale
+      }
       output: OpenFileOutput
     }
     /** Launch one of the curated multi-model AGY `/swarm` presets in the active workspace. */

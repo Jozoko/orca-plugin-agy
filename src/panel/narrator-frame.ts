@@ -117,12 +117,14 @@ export interface SanitizedNarratorView {
 export interface OverviewViewOptions {
   locale: 'en' | 'ru';
   colorScheme: 'light' | 'dark';
+  isActive?: () => boolean;
   onAction: (action: { type: string; target: string }) => void;
   onFeedback: (text: string) => void;
 }
 
 export interface OverviewViewController {
   update(snapshot: any, colorScheme?: 'light' | 'dark'): void;
+  setActive(active: boolean): void;
   destroy(): void;
 }
 
@@ -135,6 +137,7 @@ export const MAX_VIEW_JSON_BYTES = 64 * 1024;
 export const MAX_VIEW_HTML_BYTES = 64 * 1024;
 export const MAX_IFRAME_PAYLOAD_BYTES = 8 * 1024;
 export const IFRAME_RATE_LIMIT_MS = 250;
+export const IFRAME_SOURCE_BURST_LIMIT = 4;
 export const IFRAME_WATCHDOG_MS = 3000;
 
 const OVERVIEW_STYLE_ID = 'agy-swarm-overview-styles';
@@ -915,6 +918,15 @@ body {
           target: String(action.target === undefined || action.target === null ? '' : action.target)
         }
       });
+    },
+    feedback: function (text, saveAsDefault) {
+      if (typeof text !== 'string' || !text.trim()) return;
+      sendToHost({
+        source: 'agy-narrator',
+        type: 'FEEDBACK_INTENT',
+        text: text.slice(0, 1000),
+        saveAsDefault: Boolean(saveAsDefault)
+      });
     }
   });
 
@@ -925,10 +937,12 @@ body {
   });
 
   window.addEventListener('message', function (ev) {
-    var msg = ev && ev.data;
+    if (!ev || ev.source !== window.parent) return;
+    var msg = ev.data;
     if (!msg || typeof msg !== 'object' || msg.source !== 'agy-narrator-host') return;
     if (msg.theme) applyTheme(msg.theme);
-    if (msg.type === 'DATA') {
+    if (msg.type === 'THEME') return;
+    if (msg.type === 'DATA' || msg.type === 'DATA_UPDATE') {
       latestData = msg.view;
       notifyListeners(latestData);
       if (listeners.length === 0) {
@@ -965,15 +979,45 @@ export type ValidatedIframeEvent =
   | { kind: 'READY' }
   | { kind: 'RENDERED' }
   | { kind: 'ERROR'; message: string }
-  | { kind: 'NAVIGATE'; action: SanitizedAction };
+  | { kind: 'NAVIGATE'; action: SanitizedAction }
+  | { kind: 'FEEDBACK_INTENT'; text: string; saveAsDefault: boolean };
+
+function readShallowPlainProps(
+  raw: unknown,
+  maxOwnKeys: number,
+): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) {
+    return null;
+  }
+  const out: Record<string, unknown> = {};
+  let count = 0;
+  for (const key in raw as Record<string, unknown>) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+    count += 1;
+    if (count > maxOwnKeys || key.length > 32) {
+      return null;
+    }
+    const desc = Object.getOwnPropertyDescriptor(raw, key);
+    if (!desc || !Object.prototype.hasOwnProperty.call(desc, 'value')) {
+      return null;
+    }
+    out[key] = desc.value;
+  }
+  return out;
+}
 
 /**
  * Stateful security gate for `message` events originating from the sandboxed narrator iframe.
  * Enforces:
- * 1. `event.source === expectedWindow`
- * 2. Serialized payload byte length `<= 8192` (8KB)
- * 3. Per-kind rate limit `>= 250ms` (`IFRAME_RATE_LIMIT_MS`)
- * 4. Strict `validateNarratorAction` check on `NAVIGATE`
+ * 1. `event.source === expectedWindow` & opaque `origin`
+ * 2. Cheap O(1) source-wide flood rate check BEFORE inspecting `event.data`
+ * 3. Shallow getter-safe permitted-field inspection & `<= 8192` byte cap (never calls `JSON.stringify`!)
+ * 4. Per-kind rate limit `>= 250ms` (`IFRAME_RATE_LIMIT_MS`)
+ * 5. Strict `validateNarratorAction` check on `NAVIGATE`
  */
 export function createIframeMessageGate(options: {
   getExpectedSource: () => unknown;
@@ -983,6 +1027,9 @@ export function createIframeMessageGate(options: {
 }): (event: { source: unknown; origin?: string; data: unknown }) => ValidatedIframeEvent | null {
   const nowFn = options.now ?? (() => Date.now());
   const lastSeenByType = new Map<string, number>();
+  let trackedSource: unknown = null;
+  let sourceWindowStart = Number.NEGATIVE_INFINITY;
+  let sourceWindowCount = 0;
 
   return (event) => {
     const expected = options.getExpectedSource();
@@ -995,23 +1042,31 @@ export function createIframeMessageGate(options: {
       return null;
     }
 
-    const data = event.data;
-    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    if (expected !== trackedSource) {
+      trackedSource = expected;
+      sourceWindowStart = Number.NEGATIVE_INFINITY;
+      sourceWindowCount = 0;
+      lastSeenByType.clear();
+    }
+
+    // O(1) pre-parse source-wide flood rate check BEFORE touching `event.data`
+    const now = nowFn();
+    if (now - sourceWindowStart >= IFRAME_RATE_LIMIT_MS) {
+      sourceWindowStart = now;
+      sourceWindowCount = 1;
+    } else {
+      sourceWindowCount += 1;
+      if (sourceWindowCount > IFRAME_SOURCE_BURST_LIMIT) {
+        return null;
+      }
+    }
+
+    const msg = readShallowPlainProps(event.data, 5);
+    if (!msg) {
       return null;
     }
 
-    let serialized: string;
-    try {
-      serialized = JSON.stringify(data);
-    } catch {
-      return null;
-    }
-    if (!serialized || utf8ByteLength(serialized) > MAX_IFRAME_PAYLOAD_BYTES) {
-      return null;
-    }
-
-    const msg = data as Record<string, unknown>;
-    if (msg.source !== 'agy-narrator' || typeof msg.type !== 'string') {
+    if (msg.source !== 'agy-narrator' || typeof msg.type !== 'string' || msg.type.length > 32) {
       return null;
     }
 
@@ -1020,26 +1075,99 @@ export function createIframeMessageGate(options: {
       msgType !== 'READY' &&
       msgType !== 'RENDERED' &&
       msgType !== 'ERROR' &&
-      msgType !== 'NAVIGATE'
+      msgType !== 'NAVIGATE' &&
+      msgType !== 'FEEDBACK_INTENT'
     ) {
       return null;
     }
 
-    const now = nowFn();
+    // Per-type rate check BEFORE field parsing / action validation
     const prevTime = lastSeenByType.get(msgType);
     if (prevTime !== undefined && now - prevTime < IFRAME_RATE_LIMIT_MS) {
       return null;
     }
-    lastSeenByType.set(msgType, now);
 
-    if (msgType === 'READY') return { kind: 'READY' };
-    if (msgType === 'RENDERED') return { kind: 'RENDERED' };
-    if (msgType === 'ERROR') {
-      return { kind: 'ERROR', message: cleanString(msg.message, 240) };
+    if (msgType === 'READY' || msgType === 'RENDERED') {
+      for (const k of Object.keys(msg)) {
+        if (k !== 'source' && k !== 'type') return null;
+      }
+      lastSeenByType.set(msgType, now);
+      return msgType === 'READY' ? { kind: 'READY' } : { kind: 'RENDERED' };
     }
 
+    if (msgType === 'ERROR') {
+      for (const k of Object.keys(msg)) {
+        if (k !== 'source' && k !== 'type' && k !== 'message') return null;
+      }
+      if (msg.message !== undefined && typeof msg.message !== 'string') {
+        return null;
+      }
+      const rawMessage = typeof msg.message === 'string' ? msg.message : '';
+      // Fast char cap before UTF-8 byte length check (overhead ~48 bytes for JSON envelope)
+      if (
+        rawMessage.length > MAX_IFRAME_PAYLOAD_BYTES ||
+        utf8ByteLength(rawMessage) + 48 > MAX_IFRAME_PAYLOAD_BYTES
+      ) {
+        return null;
+      }
+      lastSeenByType.set(msgType, now);
+      return { kind: 'ERROR', message: cleanString(rawMessage, 240) };
+    }
+
+    if (msgType === 'FEEDBACK_INTENT') {
+      for (const k of Object.keys(msg)) {
+        if (k !== 'source' && k !== 'type' && k !== 'text' && k !== 'saveAsDefault') return null;
+      }
+      if (typeof msg.text !== 'string' || msg.text.length > MAX_IFRAME_PAYLOAD_BYTES) {
+        return null;
+      }
+      if (msg.saveAsDefault !== undefined && typeof msg.saveAsDefault !== 'boolean') {
+        return null;
+      }
+      if (utf8ByteLength(msg.text) + 64 > MAX_IFRAME_PAYLOAD_BYTES) {
+        return null;
+      }
+      const cleanedText = cleanString(msg.text, 1000);
+      if (!cleanedText) return null;
+      lastSeenByType.set(msgType, now);
+      return {
+        kind: 'FEEDBACK_INTENT',
+        text: cleanedText,
+        saveAsDefault: Boolean(msg.saveAsDefault),
+      };
+    }
+
+    // msgType === 'NAVIGATE'
+    for (const k of Object.keys(msg)) {
+      if (k !== 'source' && k !== 'type' && k !== 'action') return null;
+    }
+    const rawAction = readShallowPlainProps(msg.action, 4);
+    if (!rawAction) return null;
+    for (const k of Object.keys(rawAction)) {
+      if (k !== 'type' && k !== 'target' && k !== 'label') return null;
+    }
+    if (typeof rawAction.type !== 'string' || rawAction.type.length > 32) {
+      return null;
+    }
+    if (typeof rawAction.target === 'string') {
+      if (
+        rawAction.target.length > 1024 ||
+        utf8ByteLength(rawAction.target) + 96 > MAX_IFRAME_PAYLOAD_BYTES
+      ) {
+        return null;
+      }
+    } else if (typeof rawAction.target !== 'number' || !Number.isFinite(rawAction.target)) {
+      return null;
+    }
+    if (rawAction.label !== undefined) {
+      if (typeof rawAction.label !== 'string' || rawAction.label.length > 256) {
+        return null;
+      }
+    }
+
+    lastSeenByType.set(msgType, now);
     const validAction = validateNarratorAction(
-      msg.action,
+      rawAction,
       options.getRosterNames(),
       options.getHeadSeq(),
     );
@@ -1050,6 +1178,7 @@ export function createIframeMessageGate(options: {
 
 interface ExtractedOverviewContext {
   hasSwarm: boolean;
+  swarmId: string | null;
   title: string;
   headSeq: number;
   rosterNames: Set<string>;
@@ -1065,6 +1194,7 @@ interface ExtractedOverviewContext {
 function extractOverviewContext(raw: any): ExtractedOverviewContext {
   const empty: ExtractedOverviewContext = {
     hasSwarm: false,
+    swarmId: null,
     title: '',
     headSeq: 0,
     rosterNames: new Set<string>(['coordinator']),
@@ -1233,10 +1363,12 @@ function extractOverviewContext(raw: any): ExtractedOverviewContext {
     rawHtml && rawHtml.trim() && utf8ByteLength(rawHtml) <= MAX_VIEW_HTML_BYTES ? rawHtml : null;
 
   const title = cleanString(snap.title, 180);
-  const hasSwarm = Boolean(snap.id || title || rawMembers || sortedPosts.length > 0);
+  const swarmId = typeof snap.id === 'string' && snap.id.trim() ? snap.id.trim() : null;
+  const hasSwarm = Boolean(swarmId || title || rawMembers || sortedPosts.length > 0);
 
   return {
     hasSwarm,
+    swarmId,
     title,
     headSeq,
     rosterNames,
@@ -1546,18 +1678,27 @@ export function renderOverviewView(
   ensureOverviewStyles(doc);
 
   let destroyed = false;
+  let hostActive = true;
   let currentColorScheme: ColorScheme = options.colorScheme === 'light' ? 'light' : 'dark';
   let ctx = extractOverviewContext(snapshot);
   let preferCustomIframe = Boolean(ctx.viewHtml);
   let watchdogTripped = false;
 
   let activeIframe: HTMLIFrameElement | null = null;
+  let activeIframeSwarmId: string | null = null;
   let activeHtmlSignature: string | null = null;
   let iframeReady = false;
   let iframeRendered = false;
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
 
   const getCopy = () => COPY[options.locale === 'ru' ? 'ru' : 'en'];
+
+  const isFrameInteractive = (): boolean => {
+    if (destroyed || !hostActive) return false;
+    if (options.isActive && !options.isActive()) return false;
+    if (activeIframeSwarmId !== ctx.swarmId) return false;
+    return true;
+  };
 
   const clearWatchdog = (): void => {
     if (watchdogTimer !== null) {
@@ -1572,6 +1713,7 @@ export function renderOverviewView(
       activeIframe.parentNode.removeChild(activeIframe);
     }
     activeIframe = null;
+    activeIframeSwarmId = null;
     activeHtmlSignature = null;
     iframeReady = false;
     iframeRendered = false;
@@ -1658,7 +1800,17 @@ export function renderOverviewView(
     }
 
     if (validated.kind === 'NAVIGATE') {
+      if (!isFrameInteractive()) return;
       dispatchHostAction(validated.action);
+      return;
+    }
+
+    if (validated.kind === 'FEEDBACK_INTENT') {
+      if (!isFrameInteractive()) return;
+      const formatted = formatNarratorFeedback(validated.text, validated.saveAsDefault);
+      if (formatted) {
+        options.onFeedback(formatted);
+      }
     }
   };
 
@@ -1745,6 +1897,43 @@ export function renderOverviewView(
         parent.appendChild(btn);
       }
     }
+  };
+
+  const formatKindBadge = (kind: NarratorAttentionKind, sev: NarratorSeverity): string => {
+    if (options.locale !== 'ru') return `${kind} · ${sev}`;
+    const kindMap: Record<NarratorAttentionKind, string> = {
+      decision: 'решение',
+      failure: 'сбой',
+      review: 'ревью',
+      stuck: 'застой',
+      quota: 'квота',
+      error: 'ошибка',
+      fyi: 'инфо',
+    };
+    const sevMap: Record<NarratorSeverity, string> = {
+      high: 'высок.',
+      med: 'сред.',
+      low: 'низк.',
+    };
+    return `${kindMap[kind]} · ${sevMap[sev]}`;
+  };
+
+  const formatSeverityBadge = (sev: NarratorSeverity): string => {
+    if (options.locale !== 'ru') return sev;
+    return sev === 'high' ? 'высокий' : sev === 'med' ? 'средний' : 'низкий';
+  };
+
+  const formatWorkstreamBadge = (state: NarratorWorkstreamState): string => {
+    if (options.locale !== 'ru') return state;
+    const stateMap: Record<NarratorWorkstreamState, string> = {
+      queued: 'в очереди',
+      active: 'в работе',
+      blocked: 'блок',
+      review: 'ревью',
+      done: 'готово',
+      failed: 'ошибка',
+    };
+    return stateMap[state];
   };
 
   const renderPlainDom = (): HTMLElement => {
@@ -1844,7 +2033,7 @@ export function renderOverviewView(
         const kindBadge = doc.createElement('span');
         kindBadge.className =
           att.severity === 'high' ? 'agy-ov-badge tone-danger' : 'agy-ov-badge tone-primary';
-        kindBadge.textContent = `${att.kind} · ${att.severity}`;
+        kindBadge.textContent = formatKindBadge(att.kind, att.severity);
 
         const titleSpan = doc.createElement('strong');
         titleSpan.textContent = att.title;
@@ -1981,7 +2170,7 @@ export function renderOverviewView(
             : ws.state === 'active' || ws.state === 'done'
               ? 'agy-ov-badge tone-primary'
               : 'agy-ov-badge';
-        badge.textContent = ws.state;
+        badge.textContent = formatWorkstreamBadge(ws.state);
         const titleEl = doc.createElement('strong');
         titleEl.textContent = ws.title;
         head.append(badge, titleEl);
@@ -2084,7 +2273,7 @@ export function renderOverviewView(
         row.className = 'agy-ov-row';
         const badge = doc.createElement('span');
         badge.className = rk.severity === 'high' ? 'agy-ov-badge tone-danger' : 'agy-ov-badge';
-        badge.textContent = rk.severity;
+        badge.textContent = formatSeverityBadge(rk.severity);
         const span = doc.createElement('strong');
         span.textContent = rk.text;
         row.append(badge, span);
@@ -2162,8 +2351,13 @@ export function renderOverviewView(
       return;
     }
 
-    const signature = `${currentColorScheme}:${ctx.viewHtml}`;
-    if (activeIframe && activeHtmlSignature === signature && activeIframe.parentNode) {
+    const signature = `${ctx.swarmId ?? ''}:${ctx.viewHtml}`;
+    if (
+      activeIframe &&
+      activeIframeSwarmId === ctx.swarmId &&
+      activeHtmlSignature === signature &&
+      activeIframe.parentNode
+    ) {
       if (iframeReady) {
         pushDataToIframe();
       }
@@ -2189,6 +2383,7 @@ export function renderOverviewView(
     iframe.srcdoc = srcdoc;
 
     activeIframe = iframe;
+    activeIframeSwarmId = ctx.swarmId;
     activeHtmlSignature = signature;
     iframeReady = false;
     iframeRendered = false;
@@ -2286,19 +2481,29 @@ export function renderOverviewView(
   return {
     update(nextSnapshot: any, nextColorScheme: ColorScheme = currentColorScheme): void {
       if (destroyed) return;
+      const prevSwarmId = ctx.swarmId;
       const prevHadCustomHtml = Boolean(ctx.viewHtml);
       currentColorScheme = nextColorScheme === 'light' ? 'light' : 'dark';
       ctx = extractOverviewContext(nextSnapshot);
-      if (!prevHadCustomHtml && ctx.viewHtml && !watchdogTripped) {
+      if (prevSwarmId !== ctx.swarmId) {
+        teardownIframe();
+        watchdogTripped = false;
+        preferCustomIframe = Boolean(ctx.viewHtml);
+      } else if (!prevHadCustomHtml && ctx.viewHtml && !watchdogTripped) {
         preferCustomIframe = true;
       } else if (!ctx.viewHtml) {
         preferCustomIframe = false;
       }
       renderContent();
     },
+    setActive(active: boolean): void {
+      if (destroyed) return;
+      hostActive = Boolean(active);
+    },
     destroy(): void {
       if (destroyed) return;
       destroyed = true;
+      hostActive = false;
       teardownIframe();
       if (win && typeof win.removeEventListener === 'function') {
         win.removeEventListener('message', onWindowMessage);

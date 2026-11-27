@@ -24,7 +24,6 @@
     { "kind": "agent:read" },
     { "kind": "agent:launch" },
     { "kind": "terminal:send" },
-    { "kind": "terminal:read" },
     { "kind": "notifications:show" },
     { "kind": "storage:own" },
     { "kind": "settings:own" }
@@ -104,7 +103,10 @@
       {
         "name": "agy_swarm_bridge",
         "command": "node",
-        "args": ["dist/mcp-server.mjs"]
+        "args": [
+          "-e",
+          "(async()=>{const[fs,os,p,u]=await Promise.all([import('node:fs'),import('node:os'),import('node:path'),import('node:url')]);const h=os.homedir(),c=[],e=(process.env.AGY_SWARM_MCP_BUNDLE||'').trim();if(e&&p.isAbsolute(e))c.push(e);c.push(p.join(h,'.gemini','agy-swarm-bridge','mcp-server.mjs'));for(const d of[p.join(h,'AppData','Roaming','orca','plugins'),p.join(h,'Library','Application Support','orca','plugins'),p.join(h,'.config','orca','plugins')]){try{for(const n of fs.readdirSync(d).sort())if(/agy-swarm/i.test(n)){c.push(p.join(d,n,'dist','mcp-server.mjs'));try{for(const v of fs.readdirSync(p.join(d,n)).sort().reverse())c.push(p.join(d,n,v,'dist','mcp-server.mjs'));}catch{}}}catch{}}for(const f of c){let ok=false;try{ok=fs.statSync(f).isFile();}catch{}if(ok){const m=await import(u.pathToFileURL(f).href);if(typeof m.main==='function')m.main(process.argv.slice(1));return;}}process.stderr.write('agy_swarm_bridge: bundle not found in trusted user paths\\n');process.exit(1);})().catch(e=>{process.stderr.write(String(e)+'\\n');process.exit(1);});"
+        ]
       }
     ],
     "languagePacks": [

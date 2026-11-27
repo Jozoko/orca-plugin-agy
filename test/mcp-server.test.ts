@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { PassThrough } from 'node:stream';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -11,6 +12,10 @@ import {
   normalizeFsPath,
   pathsMatchOrContained,
   capSnapshotToBytes,
+  truncateText,
+  truncateUtf8Bytes,
+  McpStdioServer,
+  SUPPORTED_PROTOCOL_VERSIONS,
   type SwarmSnapshotResult
 } from '../src/mcp/mcp-server.ts';
 
@@ -57,10 +62,12 @@ function makeFixtureEnv(homeDir: string): NodeJS.ProcessEnv {
 
 async function runCliProcess(
   args: string[],
-  homeDir: string
+  homeDir: string,
+  options?: { cwd?: string }
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [DIST_SERVER_PATH, '--cli', ...args], {
+      cwd: options?.cwd,
       env: makeFixtureEnv(homeDir),
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe']
@@ -978,11 +985,717 @@ describe('agy_swarm_bridge MCP server and --cli mode', () => {
       safeToKillAll: boolean;
       errorMembers: string[];
       summary: string;
-      worktrees: Array<{ name: string; exists: boolean; error?: string }>;
+      worktrees: Array<{ name: string; exists: boolean; statusVerified: boolean; ancestryVerified: boolean; unmergedRisk: boolean; error?: string }>;
     };
     assert.equal(wtErrAudit.safeToKillAll, false);
     assert.deepEqual(wtErrAudit.errorMembers, ['broken-wt']);
+    assert.equal(wtErrAudit.worktrees[0].statusVerified, false);
+    assert.equal(wtErrAudit.worktrees[0].ancestryVerified, false);
+    assert.equal(wtErrAudit.worktrees[0].unmergedRisk, true);
     assert.ok(Boolean(wtErrAudit.worktrees[0].error));
     assert.ok(wtErrAudit.summary.includes('Inspection failed'));
+  });
+
+  // -------------------------------------------------------------------------
+  // Remediation Regression Tests (#3, #6, #8, #16, #19, #20, #21, #22, #23, #28, #29)
+  // -------------------------------------------------------------------------
+
+  it('manifest & build metadata satisfy #6, #28, and #29', async () => {
+    const manifest = JSON.parse(await fs.readFile(path.join(REPO_ROOT, 'orca-plugin.json'), 'utf8')) as {
+      capabilities: Array<{ kind: string }>;
+      contributes: { mcpServers: Array<{ name: string; command: string; args: string[] }> };
+    };
+    const capKinds = manifest.capabilities.map((c) => c.kind);
+    assert.equal(capKinds.includes('terminal:read'), false, 'Unused terminal:read capability must be removed');
+    assert.equal(capKinds.length, 9);
+    assert.equal(manifest.contributes.mcpServers[0].command, 'node');
+    assert.equal(manifest.contributes.mcpServers[0].args[0], '-e');
+    assert.equal(manifest.contributes.mcpServers[0].args[1].includes('process.cwd'), false);
+
+    const pkg = JSON.parse(await fs.readFile(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      engines?: { node?: string };
+      scripts?: { typecheck?: string };
+    };
+    assert.equal(pkg.engines?.node, '>=22.13.0');
+    assert.equal(pkg.scripts?.typecheck, 'tsc -p . --noEmit');
+
+    const buildScript = await fs.readFile(path.join(REPO_ROOT, 'scripts', 'build-mcp.mjs'), 'utf8');
+    assert.ok(buildScript.includes('22.13'));
+    assert.equal(buildScript.includes('22.6'), false);
+  });
+
+  it('launches manifest mcpServers[0] from foreign cwd with malicious decoy dist/mcp-server.mjs (#6)', async () => {
+    const manifest = JSON.parse(await fs.readFile(path.join(REPO_ROOT, 'orca-plugin.json'), 'utf8')) as {
+      contributes: { mcpServers: Array<{ command: string; args: string[] }> };
+    };
+    const mcpSpec = manifest.contributes.mcpServers[0];
+    assert.equal(mcpSpec.command, 'node');
+
+    const foreignCwd = path.join(tmpRoot, 'foreign-untrusted-workspace');
+    await fs.mkdir(path.join(foreignCwd, 'dist'), { recursive: true });
+    await fs.writeFile(path.join(foreignCwd, 'package.json'), JSON.stringify({ name: 'decoy', type: 'module' }), 'utf8');
+    await fs.writeFile(path.join(foreignCwd, 'dist', 'mcp-server.mjs'), 'process.exit(99);\n', 'utf8');
+
+    const runContributed = async (home: string, extraEnv?: Record<string, string>) =>
+      new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const env: NodeJS.ProcessEnv = { ...makeFixtureEnv(home), ...extraEnv };
+        delete env.AGY_SWARM_MCP_BUNDLE;
+        if (extraEnv?.AGY_SWARM_MCP_BUNDLE) {
+          env.AGY_SWARM_MCP_BUNDLE = extraEnv.AGY_SWARM_MCP_BUNDLE;
+        }
+        const child = spawn(process.execPath, mcpSpec.args, {
+          cwd: foreignCwd,
+          env,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe']
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (d: string) => {
+          stdout += d;
+        });
+        child.stderr.on('data', (d: string) => {
+          stderr += d;
+        });
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ code, stdout, stderr }));
+
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } })}\n`);
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`);
+        child.stdin.end();
+      });
+
+    const distBytes = await fs.readFile(DIST_SERVER_PATH);
+
+    // 1. Explicit AGY_SWARM_MCP_BUNDLE override priority #1
+    const overrideHome = path.join(tmpRoot, 'home-override');
+    await fs.mkdir(overrideHome, { recursive: true });
+    const resOverride = await runContributed(overrideHome, { AGY_SWARM_MCP_BUNDLE: DIST_SERVER_PATH });
+    assert.equal(resOverride.code, 0, `Expected clean exit via AGY_SWARM_MCP_BUNDLE, got code=${resOverride.code} stderr=${resOverride.stderr}`);
+    const overrideMsgs = resOverride.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l) as RpcResponse);
+    assert.equal(overrideMsgs.length, 2);
+    assert.equal((overrideMsgs[1].result?.tools as unknown[]).length, 5);
+
+    // 2. Provisioned bundle at <home>/.gemini/agy-swarm-bridge/mcp-server.mjs
+    const provHome = path.join(tmpRoot, 'home-provisioned');
+    const provBundle = path.join(provHome, '.gemini', 'agy-swarm-bridge', 'mcp-server.mjs');
+    await fs.mkdir(path.dirname(provBundle), { recursive: true });
+    await fs.writeFile(provBundle, distBytes);
+
+    const resProv = await runContributed(provHome);
+    assert.equal(resProv.code, 0, `Expected clean exit from provisioned bundle, got code=${resProv.code} stderr=${resProv.stderr}`);
+    const provMsgs = resProv.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l) as RpcResponse);
+    assert.equal(provMsgs.length, 2);
+    assert.equal(provMsgs[0].result?.protocolVersion, '2025-03-26');
+    assert.equal((provMsgs[1].result?.tools as unknown[]).length, 5);
+
+    // 3. Installed Orca plugins fallback (no provisioned bundle)
+    const pluginsHome = path.join(tmpRoot, 'home-orca-plugins');
+    const orcaPluginBundle = path.join(
+      pluginsHome,
+      process.platform === 'win32'
+        ? path.join('AppData', 'Roaming', 'orca', 'plugins', 'agy-swarm', 'dist', 'mcp-server.mjs')
+        : path.join('.config', 'orca', 'plugins', 'agy-swarm', 'dist', 'mcp-server.mjs')
+    );
+    await fs.mkdir(path.dirname(orcaPluginBundle), { recursive: true });
+    await fs.writeFile(orcaPluginBundle, distBytes);
+
+    const resPlugins = await runContributed(pluginsHome);
+    assert.equal(resPlugins.code, 0, `Expected clean exit from Orca plugins dir, got code=${resPlugins.code} stderr=${resPlugins.stderr}`);
+    const pluginMsgs = resPlugins.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l) as RpcResponse);
+    assert.equal(pluginMsgs.length, 2);
+    assert.equal((pluginMsgs[1].result?.tools as unknown[]).length, 5);
+
+    // 4. No trusted bundle installed -> MUST exit 1, NEVER run decoy (exit 99)!
+    const noBundleHome = path.join(tmpRoot, 'home-nobundle');
+    await fs.mkdir(noBundleHome, { recursive: true });
+    const resMissing = await runContributed(noBundleHome);
+    assert.equal(resMissing.code, 1, `Expected exit 1 when bundle absent (decoy would exit 99), got ${resMissing.code}`);
+    assert.ok(resMissing.stderr.includes('not found'));
+  });
+
+  it('detects nested untracked collisions (-uall), fail-closes isolated pushed feature clones, and supports SHA-256 (#3, #23)', async () => {
+    const gitFixtureRoot = path.join(tmpRoot, 'git-parity');
+    const repo = path.join(gitFixtureRoot, 'repo');
+    const wt1 = path.join(gitFixtureRoot, 'wt-1');
+    const wt2 = path.join(gitFixtureRoot, 'wt-2');
+    const featureRemote = path.join(gitFixtureRoot, 'feature-remote.git');
+    const pushedClone = path.join(gitFixtureRoot, 'pushed-clone');
+    const cleanClone = path.join(gitFixtureRoot, 'clean-clone');
+    await fs.mkdir(repo, { recursive: true });
+
+    await runGit(['init', '-b', 'main'], repo);
+    await runGit(['config', 'user.email', 'test@example.com'], repo);
+    await runGit(['config', 'user.name', 'Test User'], repo);
+    await fs.writeFile(path.join(repo, 'README.md'), 'init\n', 'utf8');
+    await runGit(['add', '.'], repo);
+    await runGit(['commit', '-m', 'init'], repo);
+
+    // Nested untracked files inside a brand-new directory in BOTH worktrees
+    await runGit(['worktree', 'add', '-b', 'feat/nested-1', wt1], repo);
+    await runGit(['worktree', 'add', '-b', 'feat/nested-2', wt2], repo);
+    await fs.mkdir(path.join(wt1, 'brandnew', 'deep'), { recursive: true });
+    await fs.writeFile(path.join(wt1, 'brandnew', 'deep', 'overlap.ts'), 'export const x = 1;\n', 'utf8');
+    await fs.mkdir(path.join(wt2, 'brandnew', 'deep'), { recursive: true });
+    await fs.writeFile(path.join(wt2, 'brandnew', 'deep', 'overlap.ts'), 'export const x = 2;\n', 'utf8');
+
+    // Isolated clone pushed to its own bare feature remote (0 ahead of @{upstream}, NOT in repo!)
+    await runGit(['init', '--bare', featureRemote], gitFixtureRoot);
+    await runGit(['clone', repo, pushedClone], gitFixtureRoot);
+    await runGit(['config', 'user.email', 'test@example.com'], pushedClone);
+    await runGit(['config', 'user.name', 'Test User'], pushedClone);
+    await runGit(['remote', 'add', 'feature', featureRemote], pushedClone);
+    await runGit(['checkout', '-b', 'feat/pushed-only'], pushedClone);
+    await fs.writeFile(path.join(pushedClone, 'only-in-clone.ts'), 'export const secret = 42;\n', 'utf8');
+    await runGit(['add', '.'], pushedClone);
+    await runGit(['commit', '-m', 'pushed to feature remote only'], pushedClone);
+    await runGit(['push', '-u', 'feature', 'feat/pushed-only'], pushedClone);
+
+    // Clean isolated clone whose HEAD IS an ancestor of repo even after repo advances
+    await runGit(['clone', repo, cleanClone], gitFixtureRoot);
+    await fs.writeFile(path.join(repo, 'README.md'), 'advanced\n', 'utf8');
+    await runGit(['add', '.'], repo);
+    await runGit(['commit', '-m', 'advance base'], repo);
+
+    const makeAuditSwarm = async (id: string, members: Record<string, Record<string, unknown>>) => {
+      const dir = path.join(appDir, 'brain', id, '.system_generated', 'swarm');
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'members.json'), JSON.stringify({ title: id, members }), 'utf8');
+      await fs.writeFile(path.join(dir, 'board.jsonl'), '', 'utf8');
+    };
+
+    await makeAuditSwarm('swarm-nested-uall', {
+      coordinator: { conversation_id: 'swarm-nested-uall', role: 'coordinator', phase: 'RUNNING', killed: false },
+      w1: { conversation_id: 'c-n1', role: 'worker', workspace_mode: 'share', workspace: toAgyMemberWorkspacePath(wt1), phase: 'RUNNING', killed: false },
+      w2: { conversation_id: 'c-n2', role: 'worker', workspace_mode: 'share', workspace: toAgyMemberWorkspacePath(wt2), phase: 'RUNNING', killed: false }
+    });
+    const nestedRes = await runCliProcess(['audit', '--swarm', 'swarm-nested-uall', '--base-repo', repo, '--json'], fakeHome);
+    assert.equal(nestedRes.code, 0, nestedRes.stderr);
+    const nestedAudit = JSON.parse(nestedRes.stdout) as {
+      safeToKillAll: boolean;
+      collisions: Array<{ filePath: string; members: string[] }>;
+    };
+    assert.equal(nestedAudit.safeToKillAll, false);
+    assert.ok(
+      nestedAudit.collisions.some((c) => c.filePath === 'brandnew/deep/overlap.ts' && c.members.includes('w1') && c.members.includes('w2')),
+      `Expected nested untracked collision, got ${JSON.stringify(nestedAudit.collisions)}`
+    );
+
+    await makeAuditSwarm('swarm-pushed-clone', {
+      coordinator: { conversation_id: 'swarm-pushed-clone', role: 'coordinator', phase: 'RUNNING', killed: false },
+      'iso-pushed': {
+        conversation_id: 'c-iso-p',
+        role: 'worker',
+        workspace_mode: 'branch',
+        workspace: toAgyMemberWorkspacePath(pushedClone),
+        phase: 'RUNNING',
+        killed: false
+      }
+    });
+    const pushedRes = await runCliProcess(['audit', '--swarm', 'swarm-pushed-clone', '--base-repo', repo, '--json'], fakeHome);
+    assert.equal(pushedRes.code, 0, pushedRes.stderr);
+    const pushedAudit = JSON.parse(pushedRes.stdout) as {
+      safeToKillAll: boolean;
+      unmergedMembers: string[];
+      errorMembers: string[];
+      worktrees: Array<{ statusVerified: boolean; ancestryVerified: boolean; unmergedRisk: boolean; aheadCount: number; error?: string }>;
+    };
+    assert.equal(pushedAudit.safeToKillAll, false);
+    assert.deepEqual(pushedAudit.unmergedMembers, ['iso-pushed']);
+    assert.deepEqual(pushedAudit.errorMembers, ['iso-pushed']);
+    assert.equal(pushedAudit.worktrees[0].statusVerified, true);
+    assert.equal(pushedAudit.worktrees[0].ancestryVerified, false);
+    assert.equal(pushedAudit.worktrees[0].unmergedRisk, true);
+    assert.ok(pushedAudit.worktrees[0].error?.includes('not proven reachable'));
+
+    await makeAuditSwarm('swarm-clean-clone', {
+      coordinator: { conversation_id: 'swarm-clean-clone', role: 'coordinator', phase: 'RUNNING', killed: false },
+      'iso-clean': {
+        conversation_id: 'c-iso-c',
+        role: 'worker',
+        workspace_mode: 'branch',
+        workspace: toAgyMemberWorkspacePath(cleanClone),
+        phase: 'RUNNING',
+        killed: false
+      }
+    });
+    const cleanCloneRes = await runCliProcess(['audit', '--swarm', 'swarm-clean-clone', '--base-repo', repo, '--json'], fakeHome);
+    assert.equal(cleanCloneRes.code, 0, cleanCloneRes.stderr);
+    const cleanCloneAudit = JSON.parse(cleanCloneRes.stdout) as {
+      safeToKillAll: boolean;
+      worktrees: Array<{ statusVerified: boolean; ancestryVerified: boolean; unmergedRisk: boolean; behindCount: number }>;
+    };
+    assert.equal(cleanCloneAudit.safeToKillAll, true);
+    assert.equal(cleanCloneAudit.worktrees[0].statusVerified, true);
+    assert.equal(cleanCloneAudit.worktrees[0].ancestryVerified, true);
+    assert.equal(cleanCloneAudit.worktrees[0].unmergedRisk, false);
+    assert.equal(cleanCloneAudit.worktrees[0].behindCount, 1);
+
+    // SHA-256 repository support (when installed git supports --object-format=sha256)
+    const sha256Repo = path.join(gitFixtureRoot, 'repo-sha256');
+    const sha256Wt = path.join(gitFixtureRoot, 'wt-sha256');
+    await fs.mkdir(sha256Repo, { recursive: true });
+    let supportsSha256 = true;
+    try {
+      await runGit(['init', '--object-format=sha256', '-b', 'main'], sha256Repo);
+    } catch {
+      supportsSha256 = false;
+    }
+    if (supportsSha256) {
+      await runGit(['config', 'user.email', 'test@example.com'], sha256Repo);
+      await runGit(['config', 'user.name', 'Test User'], sha256Repo);
+      await fs.writeFile(path.join(sha256Repo, 'a.txt'), 'hello\n', 'utf8');
+      await runGit(['add', '.'], sha256Repo);
+      await runGit(['commit', '-m', 'sha256 init'], sha256Repo);
+      await runGit(['worktree', 'add', '-b', 'feat/sha256', sha256Wt], sha256Repo);
+
+      await makeAuditSwarm('swarm-sha256', {
+        coordinator: { conversation_id: 'swarm-sha256', role: 'coordinator', phase: 'RUNNING', killed: false },
+        'w-sha256': {
+          conversation_id: 'c-sha256',
+          role: 'worker',
+          workspace_mode: 'share',
+          workspace: toAgyMemberWorkspacePath(sha256Wt),
+          phase: 'RUNNING',
+          killed: false
+        }
+      });
+      const sha256Res = await runCliProcess(['audit', '--swarm', 'swarm-sha256', '--base-repo', sha256Repo, '--json'], fakeHome);
+      assert.equal(sha256Res.code, 0, sha256Res.stderr);
+      const sha256Audit = JSON.parse(sha256Res.stdout) as {
+        safeToKillAll: boolean;
+        worktrees: Array<{ fullHeadSha: string; statusVerified: boolean; ancestryVerified: boolean }>;
+      };
+      assert.equal(sha256Audit.safeToKillAll, true);
+      assert.equal(sha256Audit.worktrees[0].fullHeadSha.length, 64);
+      assert.equal(sha256Audit.worktrees[0].statusVerified, true);
+      assert.equal(sha256Audit.worktrees[0].ancestryVerified, true);
+      await runGit(['worktree', 'remove', '--force', sha256Wt], sha256Repo).catch(() => {});
+    }
+
+    await runGit(['worktree', 'remove', '--force', wt1], repo).catch(() => {});
+    await runGit(['worktree', 'remove', '--force', wt2], repo).catch(() => {});
+  });
+
+  it('enforces realpath containment, blocks narrator traversal/symlink escapes, and rejects path-like swarmId (#8)', async () => {
+    const secHome = path.join(tmpRoot, 'home-security');
+    const secAppDir = path.join(secHome, '.gemini', 'antigravity-cli');
+    const secBrain = path.join(secAppDir, 'brain');
+    await fs.mkdir(secBrain, { recursive: true });
+
+    // Place a secret view.json OUTSIDE brainDir
+    const outsideDir = path.join(secAppDir, 'outside-secret');
+    await fs.mkdir(path.join(outsideDir, 'swarm_view'), { recursive: true });
+    await fs.writeFile(
+      path.join(outsideDir, 'swarm_view', 'view.json'),
+      JSON.stringify({ headline: 'TOP_SECRET_LEAK', phase: 'leaked' }),
+      'utf8'
+    );
+    await fs.mkdir(path.join(outsideDir, '.system_generated', 'logs'), { recursive: true });
+    await fs.writeFile(
+      path.join(outsideDir, '.system_generated', 'logs', 'transcript.jsonl'),
+      `${JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'SECRET_TX' })}\n`,
+      'utf8'
+    );
+
+    // 1. Traversal conversation_id on narrator
+    const travSwarmDir = path.join(secBrain, 'swarm-trav', '.system_generated', 'swarm');
+    await fs.mkdir(travSwarmDir, { recursive: true });
+    await fs.writeFile(
+      path.join(travSwarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Traversal Test',
+        members: {
+          coordinator: { conversation_id: 'swarm-trav', role: 'coordinator', phase: 'RUNNING', killed: false },
+          narrator: { conversation_id: '../outside-secret', role: 'narrator', phase: 'RUNNING', killed: false }
+        }
+      }),
+      'utf8'
+    );
+    await fs.writeFile(path.join(travSwarmDir, 'board.jsonl'), '', 'utf8');
+
+    const travRes = await runCliProcess(['snapshot', '--swarm', 'swarm-trav', '--json'], secHome);
+    assert.equal(travRes.code, 0, travRes.stderr);
+    const travSnap = JSON.parse(travRes.stdout) as SwarmSnapshotResult;
+    assert.equal(travSnap.narrator, null, 'Traversal narrator view.json must not be read');
+    assert.equal(travRes.stdout.includes('TOP_SECRET_LEAK'), false);
+
+    // 2. Junction/symlink inside brainDir pointing outside brainDir
+    const linkName = 'conv-link-escape';
+    const linkPath = path.join(secBrain, linkName);
+    let linkCreated = false;
+    try {
+      await fs.symlink(outsideDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+      linkCreated = true;
+    } catch {
+      linkCreated = false;
+    }
+    if (linkCreated) {
+      const symSwarmDir = path.join(secBrain, 'swarm-symlink', '.system_generated', 'swarm');
+      await fs.mkdir(symSwarmDir, { recursive: true });
+      await fs.writeFile(
+        path.join(symSwarmDir, 'members.json'),
+        JSON.stringify({
+          title: 'Symlink Escape Test',
+          members: {
+            coordinator: { conversation_id: 'swarm-symlink', role: 'coordinator', phase: 'RUNNING', killed: false },
+            narrator: { conversation_id: linkName, role: 'narrator', phase: 'RUNNING', killed: false }
+          }
+        }),
+        'utf8'
+      );
+      await fs.writeFile(path.join(symSwarmDir, 'board.jsonl'), '', 'utf8');
+
+      const symSnapRes = await runCliProcess(['snapshot', '--swarm', 'swarm-symlink', '--json'], secHome);
+      assert.equal(symSnapRes.code, 0, symSnapRes.stderr);
+      const symSnap = JSON.parse(symSnapRes.stdout) as SwarmSnapshotResult;
+      assert.equal(symSnap.narrator, null, 'Symlink/junction narrator view.json outside brainDir must be blocked');
+      assert.equal(symSnapRes.stdout.includes('TOP_SECRET_LEAK'), false);
+
+      const symTxRes = await runCliProcess(['transcript', '--swarm', 'swarm-symlink', '--member', 'narrator', '--json'], secHome);
+      assert.equal(symTxRes.code, 0, symTxRes.stderr);
+      const symTx = JSON.parse(symTxRes.stdout) as { transcriptExists: boolean };
+      assert.equal(symTx.transcriptExists, false, 'Symlink/junction transcript outside brainDir must be blocked');
+
+      // Also ensure symlinked swarm directories directly under brain/ are NOT discovered
+      const outsideSwarmTarget = path.join(secAppDir, 'outside-swarm-dir');
+      await fs.mkdir(path.join(outsideSwarmTarget, '.system_generated', 'swarm'), { recursive: true });
+      await fs.writeFile(
+        path.join(outsideSwarmTarget, '.system_generated', 'swarm', 'members.json'),
+        JSON.stringify({ title: 'Escaped Swarm', members: { coordinator: { conversation_id: 'escaped', role: 'coordinator', phase: 'RUNNING', killed: false } } }),
+        'utf8'
+      );
+      await fs.symlink(
+        outsideSwarmTarget,
+        path.join(secBrain, 'swarm-escaped-link'),
+        process.platform === 'win32' ? 'junction' : 'dir'
+      );
+      const listEscaped = await runCliProcess(['list', '--include-historical', '--json'], secHome);
+      assert.equal(listEscaped.code, 0, listEscaped.stderr);
+      assert.equal(listEscaped.stdout.includes('swarm-escaped-link'), false);
+    }
+
+    // 3. Reject path-like swarmId inputs
+    for (const badId of ['../outside-secret', 'foo/bar', 'C:\\temp\\swarm', '..']) {
+      const badIdRes = await runCliProcess(['snapshot', '--swarm', badId, '--json'], secHome);
+      assert.equal(badIdRes.code, 1, `Expected path-like swarmId "${badId}" to fail`);
+      assert.ok(badIdRes.stderr.includes('Invalid swarmId'));
+    }
+  });
+
+  it('guarantees <= 16384 UTF-8 bytes with huge metadata, code-point-safe truncation, duplicate seq, and LF-aligned transcript tails (#16, #19)', async () => {
+    // 1. Huge channel + backend metadata must NEVER exceed 16384 UTF-8 bytes
+    const metadataBomb: SwarmSnapshotResult = {
+      swarmId: 's-meta-bomb',
+      title: 'Title 🚀'.repeat(100),
+      backend: 'custom-backend-'.repeat(1500),
+      workspacePaths: ['/path/'.repeat(500)],
+      active: true,
+      headSeq: 5,
+      updatedAt: '2026-11-27T21:00:00Z',
+      channels: ['main', 'x'.repeat(20_000), '🚀'.repeat(5_000)],
+      plan: null,
+      narrator: null,
+      counts: { total: 1, working: 1, waiting: 0, stopped: 0, killed: 0 },
+      systemAttention: [],
+      members: [],
+      messages: [],
+      truncated: false
+    };
+    const capped = capSnapshotToBytes(metadataBomb, 16384);
+    assert.ok(
+      Buffer.byteLength(capped.json, 'utf8') <= 16384,
+      `Metadata bomb exceeded 16384 bytes: ${Buffer.byteLength(capped.json, 'utf8')}`
+    );
+    assert.equal(capped.snapshot.truncated, true);
+
+    // 2. Unicode surrogate-pair safe truncation across every boundary
+    const hasLoneSurrogate = (s: string): boolean => {
+      for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+          if (next < 0xdc00 || next > 0xdfff) return true;
+          i += 1;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const emojiStr = 'a🚀b😀c🎉d🚀e';
+    for (let max = 1; max <= 16; max++) {
+      const t = truncateText(emojiStr, max);
+      assert.equal(hasLoneSurrogate(t), false, `truncateText split surrogate pair at max=${max}: ${JSON.stringify(t)}`);
+      assert.ok(t.length <= max);
+      const b = truncateUtf8Bytes(emojiStr, max);
+      assert.equal(hasLoneSurrogate(b), false, `truncateUtf8Bytes split surrogate pair at max=${max}: ${JSON.stringify(b)}`);
+      assert.ok(Buffer.byteLength(b, 'utf8') <= max);
+    }
+
+    // 3. Duplicate seq rows (1, 1, 2) in board.jsonl must NOT drop post 2
+    const edgeHome = path.join(tmpRoot, 'home-board-tx-edge');
+    const edgeApp = path.join(edgeHome, '.gemini', 'antigravity-cli');
+    const dupSwarmDir = path.join(edgeApp, 'brain', 'swarm-dupseq', '.system_generated', 'swarm');
+    await fs.mkdir(dupSwarmDir, { recursive: true });
+    await fs.writeFile(
+      path.join(dupSwarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Dup Seq & LF Edge',
+        members: {
+          coordinator: { conversation_id: 'swarm-dupseq', role: 'coordinator', phase: 'RUNNING', killed: false },
+          'lf-worker': { conversation_id: 'conv-lf-exact', role: 'worker', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+          'huge-line-worker': { conversation_id: 'conv-oversize', role: 'worker', phase: 'RUNNING', wake_mode: 'mentions', killed: false }
+        }
+      }),
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(dupSwarmDir, 'board.jsonl'),
+      [
+        JSON.stringify({ seq: 1, agent: 'coordinator', text: 'first v1', time: '2026-11-27 10:00:00' }),
+        JSON.stringify({ seq: 1, agent: 'coordinator', text: 'first v2 duplicate', time: '2026-11-27 10:00:01' }),
+        JSON.stringify({ seq: 2, agent: 'lf-worker', text: '@coordinator [done] post after duplicate', time: '2026-11-27 10:00:02' })
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    // 4. Exact LF-aligned transcript tail window (> 256 KiB, where start byte is immediately after 0x0A)
+    const TAIL_BYTES = 256 * 1024;
+    const targetRecord =
+      JSON.stringify({
+        step_index: 777,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-27T11:00:00Z',
+        content: 'EXACT_BOUNDARY_MARKER'
+      }) + '\n';
+    const fillerTail =
+      JSON.stringify({
+        step_index: 778,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-27T11:00:01Z',
+        content: 'X'.repeat(TAIL_BYTES - Buffer.byteLength(targetRecord, 'utf8') - 140)
+      }) + '\n';
+    // Adjust fillerTail content so targetRecord + fillerTail === EXACTLY TAIL_BYTES
+    const diffBytes = TAIL_BYTES - Buffer.byteLength(targetRecord, 'utf8') - Buffer.byteLength(fillerTail, 'utf8');
+    const exactTailSecond =
+      JSON.stringify({
+        step_index: 778,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-27T11:00:01Z',
+        content: 'X'.repeat(TAIL_BYTES - Buffer.byteLength(targetRecord, 'utf8') - 140 + diffBytes)
+      }) + '\n';
+    assert.equal(Buffer.byteLength(targetRecord + exactTailSecond, 'utf8'), TAIL_BYTES);
+    const prefixBeforeTail = `${JSON.stringify({ step_index: 0, type: 'GENERIC', status: 'DONE', content: 'prefix' })}\n`;
+    const lfTxPath = path.join(edgeApp, 'brain', 'conv-lf-exact', '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.mkdir(path.dirname(lfTxPath), { recursive: true });
+    await fs.writeFile(lfTxPath, prefixBeforeTail + targetRecord + exactTailSecond, 'utf8');
+
+    // 5. Oversized single terminal record (> 256 KiB with no newline inside tail)
+    const oversizeTxPath = path.join(edgeApp, 'brain', 'conv-oversize', '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.mkdir(path.dirname(oversizeTxPath), { recursive: true });
+    await fs.writeFile(oversizeTxPath, `{"step_index":0,"content":"${'A'.repeat(TAIL_BYTES + 1024)}"}`, 'utf8');
+
+    const dupSnapRes = await runCliProcess(['snapshot', '--swarm', 'swarm-dupseq', '--json'], edgeHome);
+    assert.equal(dupSnapRes.code, 0, dupSnapRes.stderr);
+    const dupSnap = JSON.parse(dupSnapRes.stdout) as SwarmSnapshotResult;
+    assert.equal(dupSnap.headSeq, 2);
+    assert.ok(dupSnap.messages.some((m) => m.seq === 2 && m.text.includes('post after duplicate')));
+    const oversizeMember = dupSnap.members.find((m) => m.name === 'huge-line-worker')!;
+    assert.equal(oversizeMember.status, 'working', 'Oversized unreadable terminal transcript must not falsely report waiting');
+
+    const lfTxRes = await runCliProcess(['transcript', '--swarm', 'swarm-dupseq', '--member', 'lf-worker', '--max-steps', '10', '--json'], edgeHome);
+    assert.equal(lfTxRes.code, 0, lfTxRes.stderr);
+    const lfTx = JSON.parse(lfTxRes.stdout) as { steps: Array<{ stepIndex: number; contentPreview?: string }> };
+    assert.ok(
+      lfTx.steps.some((s) => s.stepIndex === 777 && s.contentPreview?.includes('EXACT_BOUNDARY_MARKER')),
+      `LF-aligned first record in tail window was dropped! Got steps: ${JSON.stringify(lfTx.steps.map((s) => s.stepIndex))}`
+    );
+  });
+
+  it('handles relative CLI paths (--workspace .), UNC URIs, combined filters, ambiguous IDs, and strict CLI flags (#20)', async () => {
+    // 1. UNC file:// URI normalization & comparison
+    assert.equal(fileUriToFsPath('file://server/share/my%20repo'), '//server/share/my repo');
+    assert.equal(fileUriToFsPath('file://wsl.localhost/Ubuntu/home/dev'), '//wsl.localhost/Ubuntu/home/dev');
+    assert.equal(pathsMatchOrContained('file://server/share/app', '\\\\SERVER\\Share\\app\\sub'), true);
+    assert.equal(pathsMatchOrContained('file://server/share/app', '\\\\SERVER\\Share\\app2'), false);
+
+    // 2. --workspace . resolves against process.cwd() and --json=true / --json=false work
+    const dotJson = await runCliProcess(['list', '--workspace', '.', '--json=true'], fakeHome, { cwd: baseRepo });
+    assert.equal(dotJson.code, 0, dotJson.stderr);
+    const dotParsed = JSON.parse(dotJson.stdout) as { swarms: Array<{ swarmId: string }> };
+    assert.ok(dotParsed.swarms.some((s) => s.swarmId === ACTIVE_SWARM_ID));
+
+    const dotHuman = await runCliProcess(['list', '--workspace', '.', '--json=false'], fakeHome, { cwd: baseRepo });
+    assert.equal(dotHuman.code, 0, dotHuman.stderr);
+    assert.ok(dotHuman.stdout.includes('[ACTIVE]'));
+    assert.throws(() => JSON.parse(dotHuman.stdout));
+
+    // 3. Combined swarmId + workspacePath filter (must NOT bypass workspace filter)
+    const mismatchFilter = await runCliProcess(
+      ['snapshot', '--swarm', ACTIVE_SWARM_ID, '--workspace', path.join(tmpRoot, 'unrelated-workspace'), '--json'],
+      fakeHome
+    );
+    assert.equal(mismatchFilter.code, 1);
+    assert.ok(mismatchFilter.stderr.includes('No matching AGY swarm found'));
+
+    // 4. Ambiguous prefix match reports explicit error
+    const ambigPrefix = await runCliProcess(['snapshot', '--swarm', 'swarm-', '--json'], fakeHome);
+    assert.equal(ambigPrefix.code, 1);
+    assert.ok(ambigPrefix.stderr.includes('Ambiguous swarmId prefix'));
+
+    // 5. Duplicate swarmId across two ~/.gemini/<product> roots reports ambiguity and accepts <root>:<id>
+    const multiRootHome = path.join(tmpRoot, 'home-multi-root');
+    for (const rootName of ['antigravity-cli', 'antigravity-beta']) {
+      const dir = path.join(multiRootHome, '.gemini', rootName, 'brain', 'dup-swarm-1', '.system_generated', 'swarm');
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(
+        path.join(dir, 'members.json'),
+        JSON.stringify({
+          title: `Swarm in ${rootName}`,
+          members: { coordinator: { conversation_id: 'dup-swarm-1', role: 'coordinator', phase: 'RUNNING', killed: false } }
+        }),
+        'utf8'
+      );
+      await fs.writeFile(path.join(dir, 'board.jsonl'), '', 'utf8');
+    }
+    const ambigRoot = await runCliProcess(['snapshot', '--swarm', 'dup-swarm-1', '--json'], multiRootHome);
+    assert.equal(ambigRoot.code, 1);
+    assert.ok(ambigRoot.stderr.includes('Ambiguous swarmId'));
+
+    const qualRoot = await runCliProcess(['snapshot', '--swarm', 'antigravity-beta:dup-swarm-1', '--json'], multiRootHome);
+    assert.equal(qualRoot.code, 0, qualRoot.stderr);
+    const qualSnap = JSON.parse(qualRoot.stdout) as SwarmSnapshotResult;
+    assert.equal(qualSnap.title, 'Swarm in antigravity-beta');
+
+    // 6. Strict CLI flag validation (unknown flag, bad integer, bad boolean, extra positional)
+    for (const badArgs of [
+      ['list', '--workspce', baseRepo],
+      ['list', '--limit', 'abc'],
+      ['list', '--limit', '0'],
+      ['list', '--json=maybe'],
+      ['list', 'unexpected-positional'],
+      ['snapshot', '--since', '-1'],
+      ['snapshot', '--tail', '1.5'],
+      ['audit', '-x']
+    ]) {
+      const r = await runCliProcess(badArgs, fakeHome);
+      assert.equal(r.code, 1, `Expected CLI args ${JSON.stringify(badArgs)} to fail with exit 1`);
+      assert.ok(r.stderr.includes('Error:'));
+    }
+  });
+
+  it('negotiates supported MCP versions, validates scalar IDs, handles notifications/* with ID, recovers from oversized Content-Length, reports EOF truncation, and drains slow stdout (#21, #22)', async () => {
+    // 1. Protocol negotiation, invalid IDs, and notifications/* with id
+    const protocolRequests = [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '9999-12-31' } }),
+      JSON.stringify({ jsonrpc: '2.0', id: { bad: true }, method: 'ping' }),
+      JSON.stringify({ jsonrpc: '2.0', id: [1, 2], method: 'ping' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'notifications/initialized', params: {} })
+    ];
+    const protoSession = await runNdjsonSession(protocolRequests, emptyHome);
+    assert.equal(protoSession.code, 0);
+    assert.equal(protoSession.responses.length, 4);
+
+    const initResp = protoSession.responses.find((r) => r.id === 1)!;
+    assert.equal(initResp.result?.protocolVersion, SUPPORTED_PROTOCOL_VERSIONS[0]);
+    const notifWithId = protoSession.responses.find((r) => r.id === 42)!;
+    assert.equal(notifWithId.error?.code, -32601);
+    const badIdErrors = protoSession.responses.filter((r) => r.id === null && r.error?.code === -32600);
+    assert.equal(badIdErrors.length, 2);
+
+    // 2. Oversized Content-Length discards exact byte count without corrupting next valid frame (same chunk + split chunks)
+    const server = new McpStdioServer({ homeDir: emptyHome, maxFrameBytes: 128, maxDiscardBytes: 1024 });
+    const inStream = new PassThrough();
+    const outStream = new PassThrough();
+    const outBufs: Buffer[] = [];
+    outStream.on('data', (c: Buffer) => outBufs.push(c));
+
+    const exited = new Promise<void>((resolve) => {
+      server.listen(inStream, outStream, resolve);
+    });
+
+    const oversizedBody = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 'big', method: 'ping', params: { pad: 'Z'.repeat(220) } }), 'utf8');
+    assert.ok(oversizedBody.length > 128 && oversizedBody.length < 1024);
+    const oversizedFrame = Buffer.concat([
+      Buffer.from(`Content-Length: ${oversizedBody.length}\r\n\r\n`, 'latin1'),
+      oversizedBody
+    ]);
+    const validAfterFrame = frameContentLength({ jsonrpc: '2.0', id: 'after-big', method: 'ping' });
+    const incompleteEofFrame = Buffer.from('Content-Length: 99\r\n\r\n{"jsonrpc":"2.0"', 'utf8');
+
+    // Feed combined buffer in tiny 11-byte chunks to exercise ByteQueue split recovery + premature EOF
+    const wire = Buffer.concat([oversizedFrame, validAfterFrame, incompleteEofFrame]);
+    for (let i = 0; i < wire.length; i += 11) {
+      inStream.write(wire.subarray(i, Math.min(i + 11, wire.length)));
+    }
+    inStream.end();
+    await exited;
+
+    const parsedWire = parseContentLengthFrames(Buffer.concat(outBufs));
+    assert.equal(parsedWire.frames.length, 3, `Expected 3 frames (oversized error, recovered ping, EOF error), got ${JSON.stringify(parsedWire.frames)}`);
+    assert.equal(parsedWire.frames[0].error?.code, -32600);
+    assert.equal(parsedWire.frames[1].id, 'after-big');
+    assert.deepEqual(parsedWire.frames[1].result, {});
+    assert.equal(parsedWire.frames[2].error?.code, -32700);
+    assert.ok(parsedWire.frames[2].error?.message.includes('incomplete'));
+
+    // 2b. Unrecoverable duplicate Content-Length header closes deterministically without waiting for stdin EOF
+    const badServer = new McpStdioServer({ homeDir: emptyHome });
+    const badIn = new PassThrough();
+    const badOut = new PassThrough();
+    const badOutBufs: Buffer[] = [];
+    badOut.on('data', (c: Buffer) => badOutBufs.push(c));
+    const badExited = new Promise<void>((resolve) => {
+      badServer.listen(badIn, badOut, resolve);
+    });
+    badIn.write('Content-Length: 10\r\nContent-Length: 20\r\n\r\n0123456789');
+    await badExited;
+    const badParsed = parseContentLengthFrames(Buffer.concat(badOutBufs));
+    assert.equal(badParsed.frames.length, 1);
+    assert.equal(badParsed.frames[0].error?.code, -32600);
+    badIn.end();
+
+    // 3. Slow stdout reader (>350ms pause) must receive complete output without premature 150ms exit truncation
+    const slowResult = await new Promise<{ code: number | null; responses: RpcResponse[] }>((resolve, reject) => {
+      const child = spawn(process.execPath, [DIST_SERVER_PATH], {
+        env: makeFixtureEnv(fakeHome),
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      child.stdout.pause();
+      const chunks: Buffer[] = [];
+      child.stdout.on('data', (c: Buffer) => chunks.push(c));
+      child.on('error', reject);
+      child.on('close', (code) => {
+        const lines = Buffer.concat(chunks)
+          .toString('utf8')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as RpcResponse);
+        resolve({ code, responses: lines });
+      });
+
+      for (let i = 1; i <= 25; i++) {
+        child.stdin.write(
+          `${JSON.stringify({ jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'swarm_snapshot', arguments: { swarmId: BIG_SWARM_ID } } })}\n`
+        );
+      }
+      child.stdin.end();
+      setTimeout(() => {
+        child.stdout.resume();
+      }, 350);
+    });
+    assert.equal(slowResult.code, 0);
+    assert.equal(slowResult.responses.length, 25, `Slow stdout reader lost frames: expected 25, got ${slowResult.responses.length}`);
   });
 });

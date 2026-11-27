@@ -12,6 +12,8 @@
  * unit tests without touching the host filesystem or real git worktrees.
  */
 
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { SwarmStore } from '../core/swarm-store.ts'
 import {
   auditSwarmWorktrees as bridgeAuditSwarmWorktrees,
@@ -31,7 +33,6 @@ import {
   buildSwarmPresetPrompt,
   detectAgyFastCliPath,
   normalizeForwardSlashes,
-  shellQuoteArg,
   type CodexReviewDispatch,
   type CodexReviewDispatchOptions,
   type SwarmPresetPromptOptions,
@@ -43,9 +44,11 @@ import {
   type WatchdogSnapshotInput,
   type WatchdogWorktreeAuditInput,
 } from '../core/watchdog.ts'
+import { t } from '../i18n.ts'
 import type {
   BoardPostView,
   JsonObject,
+  Locale,
   MemberInspectionResult,
   MentionEdge,
   NarratorOverviewData,
@@ -63,12 +66,19 @@ import type {
   WorkspaceMode,
 } from '../protocol.ts'
 
+const execFileAsync = promisify(execFile)
+const FULL_OID_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/i
+
 export type {
   CodexReviewDispatch,
   CodexReviewDispatchOptions,
   SwarmPresetPromptOptions,
   WatchdogEvaluateOptions,
   WatchdogEvaluation,
+}
+
+export interface WorkerWatchdogEvaluateOptions extends WatchdogEvaluateOptions {
+  autoCommitSeen?: boolean
 }
 
 export interface ScanSwarmsParams {
@@ -81,6 +91,10 @@ export interface GetSnapshotParams {
   baseRepoPath?: string | null
   auditWorktrees?: boolean
   tailMessages?: number
+  maxBytes?: number
+  beforeSeq?: number
+  sinceSeq?: number
+  locale?: Locale
 }
 
 export interface InspectMemberParams {
@@ -88,6 +102,7 @@ export interface InspectMemberParams {
   memberName: string
   maxSteps?: number
   baseRepoPath?: string | null
+  locale?: Locale
 }
 
 export interface LandWorktreeParams {
@@ -96,6 +111,25 @@ export interface LandWorktreeParams {
   mode: 'merge' | 'cherry-pick'
   memberName?: string
 }
+
+export interface PrepareWorktreePromoteParams {
+  worktreePath: string
+  baseRepoPath: string
+  branch: string
+  expectedHeadSha?: string | null
+  memberName: string
+}
+
+export interface PrepareWorktreePromoteResult {
+  ok: boolean
+  baseBranch: string
+  verifiedHeadSha?: string | null
+  imported?: boolean
+  error?: string
+  message?: string
+}
+
+export type WatchdogDeliveredItem = string | { key: string; swarmId: string; seq?: number }
 
 export interface WorkerBackend {
   scanSwarms(options?: ScanSwarmsParams): Promise<SwarmSummary[]>
@@ -111,20 +145,25 @@ export interface WorkerBackend {
     maxChars?: number,
   ): Promise<WorktreeDiffResult>
   landWorkerWorktree(options: LandWorktreeParams): Promise<WorktreeLandOutput>
+  prepareWorktreeForPromotion?(
+    options: PrepareWorktreePromoteParams,
+  ): Promise<PrepareWorktreePromoteResult>
   detectAgyFastCliPath(): Promise<string | null>
   buildPresetPrompt(presetId: PresetId, options?: SwarmPresetPromptOptions): string
   buildCodexReviewDispatch(options?: CodexReviewDispatchOptions): CodexReviewDispatch
   evaluateWatchdog(
     snapshot: SwarmSnapshotView | null,
     worktreeAudit: WorktreeAuditView | null,
-    options?: WatchdogEvaluateOptions,
+    options?: WorkerWatchdogEvaluateOptions,
   ): WatchdogEvaluation
   loadWatchdogSeenKeys(keys: readonly string[]): void
   exportWatchdogSeenKeys(): string[]
+  markWatchdogDelivered?(items: readonly WatchdogDeliveredItem[]): void
   clearCaches?(): void
 }
 
 const WSL_PATH_PATTERN = /^(?:\\\\|\/\/)wsl(?:\.localhost|\$)(?:\\|\/)/i
+const REMOTE_PATH_PREFIX_PATTERN = /^(?:ssh|runtime):/i
 const REMOTE_CMD_PREFIX_PATTERN = /^\s*(?:wsl(?:\.exe)?|ssh(?:\.exe)?)\b/i
 
 /**
@@ -164,7 +203,7 @@ export function isRemoteOrWslWorkspace(
   }
 
   const wsPath = workspace?.path?.trim() ?? ''
-  if (wsPath.length > 0 && WSL_PATH_PATTERN.test(wsPath)) {
+  if (wsPath.length > 0 && (WSL_PATH_PATTERN.test(wsPath) || REMOTE_PATH_PREFIX_PATTERN.test(wsPath))) {
     return true
   }
 
@@ -177,18 +216,66 @@ export function isRemoteOrWslWorkspace(
 }
 
 /**
- * Builds a shell-safe directory-change command for opening a terminal inside a worktree.
+ * Fail-closed positive locality check: returns `true` ONLY when `workspace` was
+ * positively resolved from `workspace.list`, has a non-empty local filesystem path,
+ * has a local `hostId` (`'local'` or `null`/empty), and is not WSL/SSH/remote.
+ */
+export function isPositivelyLocalWorkspace(
+  workspace: { path?: string | null; hostId?: string | null } | null | undefined,
+  command?: string | null,
+): boolean {
+  if (!workspace) return false
+  const wsPath = workspace.path?.trim() ?? ''
+  if (!wsPath) return false
+  return !isRemoteOrWslWorkspace(workspace, command)
+}
+
+/**
+ * Encodes a JSON payload as pure ASCII Base64 (`[A-Za-z0-9+/=]`) for safe
+ * shell-agnostic transport into `node -e "..."` across cmd.exe, PowerShell, and Bash.
+ */
+export function encodeCrossShellBase64(payload: unknown): string {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')
+}
+
+/**
+ * Extracts and decodes the Base64 JSON payload from a cross-shell `node -e` command.
+ */
+export function decodeCrossShellBase64Payload<T = unknown>(command: string): T | null {
+  const match = /Buffer\.from\('([A-Za-z0-9+/=]+)','base64'\)/.exec(command)
+  if (!match?.[1]) return null
+  try {
+    return JSON.parse(Buffer.from(match[1], 'base64').toString('utf8')) as T
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Builds a shell-agnostic `node -e` command that runs `cmd` with exact `args` via
+ * `child_process.spawnSync(..., { stdio: 'inherit' })` without shell quoting hazards.
+ * Contains zero spaces, `$`, `%`, `!`, backticks, backslashes, or nested double quotes
+ * inside the double-quoted `-e` script so it runs identically in cmd.exe, PowerShell,
+ * Git Bash, and zsh.
+ */
+export function buildCrossShellExecCommand(cmd: string, args: readonly string[]): string {
+  const b64 = encodeCrossShellBase64({ cmd, args: [...args] })
+  return `node -e "((d,p,c)=>{((r)=>{if(r.error){console.error(r.error.message);p.exit(1)}p.exit(r.status===null?1:r.status)})(c.spawnSync(d.cmd,d.args,{stdio:'inherit'}))})(JSON.parse(Buffer.from('${b64}','base64').toString('utf8')),process,require('node:child_process'))"`
+}
+
+/**
+ * Builds a shell-agnostic directory-change + interactive-shell command for opening
+ * a terminal inside a worktree. Works identically in cmd.exe, PowerShell, Git Bash,
+ * and zsh even for paths containing spaces, ASCII `'`, or Unicode typographic quotes.
  */
 export function buildCdShellCommand(
   targetDir: string,
   platform: string = getHostPlatform(),
 ): string {
   const cleaned = normalizeLocalPath(targetDir)
-  if (platform === 'win32') {
-    const winPath = cleaned.replace(/\//g, '\\')
-    return `Set-Location -LiteralPath ${shellQuoteArg(winPath, 'powershell')}`
-  }
-  return `cd ${shellQuoteArg(cleaned, 'posix')}`
+  const cwd = platform === 'win32' ? cleaned.replace(/\//g, '\\') : cleaned
+  const b64 = encodeCrossShellBase64({ cwd })
+  return `node -e "((d,p,c,f)=>{p.chdir(d.cwd);((s)=>{((r)=>{p.exit(r.status===null?1:r.status)})(c.spawnSync(s,[],{stdio:'inherit'}))})(p.env.SHELL?(p.platform==='win32'?(f.existsSync(p.env.SHELL)?p.env.SHELL:(p.env.COMSPEC?p.env.COMSPEC:'cmd.exe')):p.env.SHELL):(p.platform==='win32'?(p.env.COMSPEC?p.env.COMSPEC:'cmd.exe'):'/bin/sh'))})(JSON.parse(Buffer.from('${b64}','base64').toString('utf8')),process,require('node:child_process'),require('node:fs'))"`
 }
 
 function toWorkspaceMode(raw?: string | null): WorkspaceMode {
@@ -200,6 +287,7 @@ function mapCoreSummary(summary: CoreSwarmSummary): SwarmSummary {
   const paths = Array.isArray(summary.workspacePaths) ? [...summary.workspacePaths] : []
   return {
     id: summary.id,
+    coordinatorConversationId: summary.coordinatorConversationId ?? null,
     title: summary.title || 'AGY Swarm',
     appDir: summary.appDir,
     workspacePaths: paths,
@@ -243,6 +331,10 @@ function mapCoreMember(
   worktreeByMember: ReadonlyMap<string, WorktreeStatusView>,
 ): SwarmMemberView {
   const worktree = worktreeByMember.get(member.name) ?? null
+  const ext = member as CoreSwarmMember & {
+    statusConfidence?: 'confirmed' | 'inferred' | 'unknown'
+    canResumeSafely?: boolean
+  }
   return {
     name: member.name,
     conversationId: member.conversationId,
@@ -254,6 +346,8 @@ function mapCoreMember(
     workspaceMode: toWorkspaceMode(member.workspaceMode),
     workspacePath: member.workspacePath ? normalizeLocalPath(member.workspacePath) : null,
     status: member.status,
+    statusConfidence: ext.statusConfidence,
+    canResumeSafely: typeof ext.canResumeSafely === 'boolean' ? ext.canResumeSafely : undefined,
     phase: member.phase ?? null,
     desiredState: member.desiredState ?? null,
     wakeMode: member.wakeMode ?? null,
@@ -398,6 +492,7 @@ function mapCoreOverview(snapshot: CoreSwarmSnapshot): NarratorOverviewData | nu
 function mapCoreAttention(
   snapshot: CoreSwarmSnapshot,
   worktreeAudit: WorktreeAuditView | null,
+  locale: Locale = 'en',
 ): SystemAttentionItem[] {
   const items: SystemAttentionItem[] = []
 
@@ -447,8 +542,10 @@ function mapCoreAttention(
         id: `collision:${collision.filePath}`,
         kind: 'file_collision',
         severity: 'warning',
-        title: `File collision: ${collision.filePath}`,
-        detail: `Modified concurrently by ${collision.members.map((m) => `@${m}`).join(', ')}`,
+        title: t(locale, 'attention.collisionTitle', { file: collision.filePath }),
+        detail: t(locale, 'attention.collisionDetail', {
+          members: collision.members.map((m) => `@${m}`).join(', '),
+        }),
         memberName: collision.members[0] ?? null,
         filePath: collision.filePath,
         seq: null,
@@ -463,10 +560,14 @@ function mapCoreAttention(
         id: `unmerged:${memberName}`,
         kind: 'unmerged_worktree',
         severity: 'warning',
-        title: `Unmerged worktree on @${memberName}`,
+        title: t(locale, 'attention.unmergedTitle', { member: memberName }),
         detail: wt
-          ? `Branch ${wt.branch ?? 'detached'} (+${wt.aheadCount} ahead, ${wt.dirtyCount} dirty)`
-          : `Worker @${memberName} has unmerged share/branch changes.`,
+          ? t(locale, 'attention.unmergedDetail', {
+              branch: wt.branch ?? t(locale, 'members.worktree.detached'),
+              ahead: wt.aheadCount,
+              dirty: wt.dirtyCount,
+            })
+          : t(locale, 'attention.unmergedDetailFallback', { member: memberName }),
         memberName,
         filePath: null,
         seq: null,
@@ -502,16 +603,22 @@ function normalizeWorktreeAuditReport(
   const rawList = raw?.worktrees ?? []
 
   const worktrees: WorktreeStatusView[] = rawList.map((item) => {
+    const ext = item as typeof item & {
+      statusVerified?: boolean
+      ancestryVerified?: boolean
+    }
     const memberName = item.memberName || 'unknown'
     const memberInfo = memberByName.get(memberName)
     const dirtyCount = item.dirtyCount ?? 0
     const untrackedCount = item.untrackedCount ?? 0
     const aheadCount = item.aheadCount ?? 0
     const behindCount = item.behindCount ?? 0
+    const unverified = ext.statusVerified === false || ext.ancestryVerified === false
     const unmergedRisk =
-      typeof item.unmergedRisk === 'boolean'
+      unverified ||
+      (typeof item.unmergedRisk === 'boolean'
         ? item.unmergedRisk
-        : dirtyCount > 0 || untrackedCount > 0 || aheadCount > 0
+        : dirtyCount > 0 || untrackedCount > 0 || aheadCount > 0)
 
     return {
       memberName,
@@ -527,6 +634,9 @@ function normalizeWorktreeAuditReport(
       behindCount,
       changedFiles: [...(item.changedFiles ?? [])],
       unmergedRisk,
+      statusVerified: typeof ext.statusVerified === 'boolean' ? ext.statusVerified : undefined,
+      ancestryVerified:
+        typeof ext.ancestryVerified === 'boolean' ? ext.ancestryVerified : undefined,
       collisions: item.collisions ? [...item.collisions] : (collisionsByMember.get(memberName) ?? []),
       error: item.error ?? null,
     }
@@ -537,12 +647,17 @@ function normalizeWorktreeAuditReport(
       ? [...raw.unmergedMembers]
       : worktrees.filter((w) => w.exists && w.unmergedRisk).map((w) => w.memberName)
 
+  const hasUnverifiedOrError = worktrees.some(
+    (w) =>
+      w.exists &&
+      (Boolean(w.error) || w.statusVerified === false || w.ancestryVerified === false),
+  )
+
   const safeToKillAll =
-    typeof raw?.safeToKillAll === 'boolean'
+    !hasUnverifiedOrError &&
+    (typeof raw?.safeToKillAll === 'boolean'
       ? raw.safeToKillAll
-      : unmergedMembers.length === 0 &&
-        collisions.length === 0 &&
-        !worktrees.some((w) => w.exists && Boolean(w.error))
+      : unmergedMembers.length === 0 && collisions.length === 0)
 
   return {
     auditedAt: raw?.auditedAt ?? Date.now(),
@@ -570,6 +685,11 @@ export function adaptSnapshotForWatchdog(
     status: m.status,
     killed: m.killed,
     donePosted: m.donePosted,
+    quotaExhausted: Boolean(m.quotaExhausted),
+    steps: m.stepCount,
+    stepCount: m.stepCount,
+    updatedAt: m.updatedAt ?? null,
+    transcriptMtimeMs: m.updatedAt ?? null,
     workspaceMode: m.workspaceMode,
     workspacePath: m.workspacePath,
     model: m.model,
@@ -694,6 +814,167 @@ function mapTranscriptSteps(transcript: MemberTranscriptResult): TranscriptStepV
   }))
 }
 
+async function runGitInDir(
+  cwd: string,
+  args: readonly string[],
+  readOnly = true,
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  try {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+      ...(readOnly ? { GIT_OPTIONAL_LOCKS: '0' } : {}),
+    }
+    const { stdout, stderr } = await execFileAsync('git', [...args], {
+      cwd,
+      windowsHide: true,
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
+      encoding: 'utf8',
+      env,
+    })
+    return { ok: true, stdout: stdout.trim(), stderr: stderr.trim() }
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string }
+    return {
+      ok: false,
+      stdout: typeof e.stdout === 'string' ? e.stdout.trim() : '',
+      stderr: typeof e.stderr === 'string' ? e.stderr.trim() : (e.message ?? String(err)),
+    }
+  }
+}
+
+function sanitizePromotedRefSegment(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[-./]+|[-./]+$/g, '')
+  return cleaned.slice(0, 64) || 'worker'
+}
+
+/**
+ * Verifies the worker worktree's exact `HEAD` OID (40- or 64-hex) and ensures
+ * the base repository has a local branch ref pointing to that exact commit before
+ * `workspace.create` promotes it into an Orca workspace.
+ *
+ * - If `refs/heads/<branch>` in `baseRepoPath` already points to `actualHeadSha`, reuses it.
+ * - If `refs/heads/<branch>` does not exist in `baseRepoPath` (e.g. isolated `branch` clone),
+ *   imports `<actualHeadSha>` into `refs/heads/<branch>` via `git fetch --no-tags`.
+ * - If `refs/heads/<branch>` exists in `baseRepoPath` with a DIFFERENT OID, imports
+ *   `<actualHeadSha>` into a non-colliding `swarm-promote/<member>-<shortSha>` ref so
+ *   the base repository's existing branch is never overwritten and Orca promotes the exact tip.
+ */
+export async function prepareWorktreeForPromotion(
+  params: PrepareWorktreePromoteParams,
+): Promise<PrepareWorktreePromoteResult> {
+  const worktreePath = normalizeLocalPath(params.worktreePath)
+  const baseRepoPath = normalizeLocalPath(params.baseRepoPath)
+  const branch = params.branch.trim()
+
+  if (!worktreePath || !baseRepoPath || !branch) {
+    return {
+      ok: false,
+      baseBranch: branch,
+      error: 'promote_import_failed',
+      message: 'Missing worktree path, base repo path, or branch name.',
+    }
+  }
+
+  const headRes = await runGitInDir(worktreePath, ['rev-parse', '--verify', 'HEAD'], true)
+  const actualHeadSha = headRes.stdout.trim()
+  if (!headRes.ok || !FULL_OID_RE.test(actualHeadSha)) {
+    return {
+      ok: false,
+      baseBranch: branch,
+      error: 'promote_import_failed',
+      message: headRes.stderr || 'Failed to verify worker worktree HEAD OID.',
+    }
+  }
+
+  const expected = params.expectedHeadSha?.trim() ?? ''
+  if (expected && FULL_OID_RE.test(expected) && expected.toLowerCase() !== actualHeadSha.toLowerCase()) {
+    return {
+      ok: false,
+      baseBranch: branch,
+      verifiedHeadSha: actualHeadSha,
+      error: 'head_changed',
+      message: `Worktree HEAD moved from ${expected.slice(0, 12)} to ${actualHeadSha.slice(0, 12)}.`,
+    }
+  }
+
+  const baseRef = `refs/heads/${branch}`
+  const existingBase = await runGitInDir(baseRepoPath, ['rev-parse', '--verify', '--quiet', baseRef], true)
+  if (existingBase.ok && existingBase.stdout.trim().toLowerCase() === actualHeadSha.toLowerCase()) {
+    return {
+      ok: true,
+      baseBranch: branch,
+      verifiedHeadSha: actualHeadSha,
+      imported: false,
+    }
+  }
+
+  let targetBranch = branch
+  if (existingBase.ok && existingBase.stdout.trim().length > 0) {
+    // Existing base repo branch points to a different commit; avoid overwriting it.
+    const slug = sanitizePromotedRefSegment(params.memberName)
+    targetBranch = `swarm-promote/${slug}-${actualHeadSha.slice(0, 8)}`
+  }
+
+  const targetRef = `refs/heads/${targetBranch}`
+  const existingTarget = await runGitInDir(
+    baseRepoPath,
+    ['rev-parse', '--verify', '--quiet', targetRef],
+    true,
+  )
+  if (existingTarget.ok && existingTarget.stdout.trim().toLowerCase() === actualHeadSha.toLowerCase()) {
+    return {
+      ok: true,
+      baseBranch: targetBranch,
+      verifiedHeadSha: actualHeadSha,
+      imported: false,
+    }
+  }
+
+  const fetchRes = await runGitInDir(
+    baseRepoPath,
+    ['fetch', '--no-tags', '--', worktreePath, `${actualHeadSha}:${targetRef}`],
+    false,
+  )
+  if (!fetchRes.ok) {
+    return {
+      ok: false,
+      baseBranch: targetBranch,
+      verifiedHeadSha: actualHeadSha,
+      error: 'promote_import_failed',
+      message: fetchRes.stderr || `Failed to import ${actualHeadSha.slice(0, 12)} into ${targetRef}.`,
+    }
+  }
+
+  const verifyImported = await runGitInDir(
+    baseRepoPath,
+    ['rev-parse', '--verify', '--quiet', targetRef],
+    true,
+  )
+  if (!verifyImported.ok || verifyImported.stdout.trim().toLowerCase() !== actualHeadSha.toLowerCase()) {
+    return {
+      ok: false,
+      baseBranch: targetBranch,
+      verifiedHeadSha: actualHeadSha,
+      error: 'promote_import_failed',
+      message: `Imported ref ${targetRef} did not match verified OID ${actualHeadSha.slice(0, 12)}.`,
+    }
+  }
+
+  return {
+    ok: true,
+    baseBranch: targetBranch,
+    verifiedHeadSha: actualHeadSha,
+    imported: true,
+  }
+}
+
 export interface LiveBackendOptions {
   homeDir?: string
   appDirs?: string[]
@@ -768,9 +1049,18 @@ export function createLiveWorkerBackend(options?: LiveBackendOptions): WorkerBac
       swarmId: string,
       snapOptions?: GetSnapshotParams,
     ): Promise<SwarmSnapshotView | null> {
-      const coreSnap = await store.getSnapshot(swarmId, {
-        tailMessages: snapOptions?.tailMessages,
-      })
+      const storeOpts: Record<string, unknown> = {
+        tailMessages: snapOptions?.tailMessages ?? 200,
+        maxBytes: snapOptions?.maxBytes ?? 180_000,
+      }
+      if (typeof snapOptions?.beforeSeq === 'number') {
+        storeOpts.beforeSeq = snapOptions.beforeSeq
+      }
+      if (typeof snapOptions?.sinceSeq === 'number') {
+        storeOpts.sinceSeq = snapOptions.sinceSeq
+      }
+
+      const coreSnap = await store.getSnapshot(swarmId, storeOpts)
       if (!coreSnap) return null
 
       const primaryWorkspacePath = coreSnap.summary.workspacePaths[0] ?? null
@@ -800,10 +1090,20 @@ export function createLiveWorkerBackend(options?: LiveBackendOptions): WorkerBac
       const posts = coreSnap.posts.map(mapCorePost)
       const edges = mapCoreEdges(coreSnap)
       const overview = mapCoreOverview(coreSnap)
-      const attention = mapCoreAttention(coreSnap, worktreeAudit)
+      const attention = mapCoreAttention(coreSnap, worktreeAudit, snapOptions?.locale ?? 'en')
+      const extSnap = coreSnap as CoreSwarmSnapshot & {
+        totalMessages?: number
+        hasOlderMessages?: boolean
+      }
+      const totalMessages = extSnap.totalMessages ?? coreSnap.totalPosts ?? posts.length
+      const hasOlderMessages =
+        typeof extSnap.hasOlderMessages === 'boolean'
+          ? extSnap.hasOlderMessages
+          : totalMessages > posts.length
 
       return {
         id: coreSnap.summary.id,
+        coordinatorConversationId: coreSnap.summary.coordinatorConversationId ?? null,
         title: coreSnap.summary.title || 'AGY Swarm',
         appDir: coreSnap.summary.appDir,
         workspacePaths: [...coreSnap.summary.workspacePaths],
@@ -814,6 +1114,8 @@ export function createLiveWorkerBackend(options?: LiveBackendOptions): WorkerBac
         channels: [...coreSnap.channels],
         members,
         posts,
+        totalMessages,
+        hasOlderMessages,
         edges,
         attention,
         overview,
@@ -827,6 +1129,7 @@ export function createLiveWorkerBackend(options?: LiveBackendOptions): WorkerBac
         this.getSnapshot(params.swarmId, {
           baseRepoPath: params.baseRepoPath,
           auditWorktrees: true,
+          locale: params.locale,
         }),
       ])
 
@@ -839,11 +1142,23 @@ export function createLiveWorkerBackend(options?: LiveBackendOptions): WorkerBac
         .filter((p) => p.agent === params.memberName)
         .slice(-20)
 
+      const extTranscript = transcript as
+        | (MemberTranscriptResult & {
+            statusConfidence?: 'confirmed' | 'inferred' | 'unknown'
+            canResumeSafely?: boolean
+          })
+        | null
+
       return {
         swarmId: transcript?.swarmId ?? params.swarmId,
         memberName: transcript?.memberName ?? member?.name ?? params.memberName,
         conversationId: transcript?.conversationId ?? member?.conversationId ?? '',
         status: transcript?.status ?? member?.status ?? 'stopped',
+        statusConfidence: extTranscript?.statusConfidence ?? member?.statusConfidence,
+        canResumeSafely:
+          typeof extTranscript?.canResumeSafely === 'boolean'
+            ? extTranscript.canResumeSafely
+            : member?.canResumeSafely,
         model: member?.appliedModel ?? member?.model ?? null,
         workspaceMode: member?.workspaceMode ?? 'inherit',
         workspacePath: member?.workspacePath ?? null,
@@ -893,6 +1208,12 @@ export function createLiveWorkerBackend(options?: LiveBackendOptions): WorkerBac
       })
     },
 
+    async prepareWorktreeForPromotion(
+      params: PrepareWorktreePromoteParams,
+    ): Promise<PrepareWorktreePromoteResult> {
+      return prepareWorktreeForPromotion(params)
+    },
+
     async detectAgyFastCliPath(): Promise<string | null> {
       return detectAgyFastCliPath()
     },
@@ -908,12 +1229,12 @@ export function createLiveWorkerBackend(options?: LiveBackendOptions): WorkerBac
     evaluateWatchdog(
       snapshot: SwarmSnapshotView | null,
       worktreeAudit: WorktreeAuditView | null,
-      evalOptions?: WatchdogEvaluateOptions,
+      evalOptions?: WorkerWatchdogEvaluateOptions,
     ): WatchdogEvaluation {
       return watchdog.evaluate(
         adaptSnapshotForWatchdog(snapshot),
         adaptAuditForWatchdog(worktreeAudit),
-        evalOptions,
+        evalOptions as WatchdogEvaluateOptions,
       )
     },
 
@@ -925,6 +1246,10 @@ export function createLiveWorkerBackend(options?: LiveBackendOptions): WorkerBac
       return watchdog.exportSeenKeys()
     },
 
+    markWatchdogDelivered(items: readonly WatchdogDeliveredItem[]): void {
+      watchdog.markDelivered(items)
+    },
+
     clearCaches(): void {
       store.clearCaches()
     },
@@ -933,6 +1258,13 @@ export function createLiveWorkerBackend(options?: LiveBackendOptions): WorkerBac
 
 let activeOverrideBackend: WorkerBackend | null = null
 let defaultBackendInstance: WorkerBackend | null = null
+
+/**
+ * Returns true when tests have installed a custom override backend via `setWorkerBackend`.
+ */
+export function isUsingOverrideBackend(): boolean {
+  return activeOverrideBackend !== null
+}
 
 /**
  * Sets a custom `WorkerBackend` (used by unit tests with `mountWorker`).

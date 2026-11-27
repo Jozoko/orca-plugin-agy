@@ -5,13 +5,16 @@
   "private": false,
   "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/Jozoko/orca-plugin-agy.git"
   },
   "scripts": {
     "build:mcp": "node scripts/build-mcp.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -p . --noEmit",
     "validate": "orca plugin validate . --json",
     "test": "orca plugin test . --json",
     "check": "orca plugin check . --json"

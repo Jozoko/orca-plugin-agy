@@ -137,6 +137,8 @@ export interface GraphViewOptions {
 
 export interface GraphViewController {
   update(snapshot: any): void;
+  pause(): void;
+  isPlaying(): boolean;
   destroy(): void;
 }
 
@@ -161,6 +163,7 @@ const COPY = {
     jumpToSeq: 'Jump to post',
     nodesLabel: 'nodes',
     edgesLabel: 'edges',
+    postsCountLabel: 'posts',
     broadcastTitle: '@all broadcasts sent',
     directMentions: 'direct',
     viaAllMentions: 'via @all',
@@ -181,7 +184,7 @@ const COPY = {
     play: 'Пуск',
     pause: 'Пауза',
     stepForward: 'Шаг вперёд',
-    live: 'Live',
+    live: 'В эфире',
     replay: 'Повтор',
     noPosts: 'Сообщений на доске пока нет.',
     emptyGraph: 'Нет активного графа роя.',
@@ -189,6 +192,7 @@ const COPY = {
     jumpToSeq: 'Перейти к посту',
     nodesLabel: 'узлов',
     edgesLabel: 'связей',
+    postsCountLabel: 'постов',
     broadcastTitle: 'Отправлено @all оповещений',
     directMentions: 'прямых',
     viaAllMentions: 'через @all',
@@ -1781,7 +1785,7 @@ export function renderGraphView(
 
       const title = createSvgElement(doc, 'title');
       const tooltipParts = [`@${node.label}`, statusLabel(node.status)];
-      if (node.postCount > 0) tooltipParts.push(`posts: ${node.postCount}`);
+      if (node.postCount > 0) tooltipParts.push(`${c.postsCountLabel}: ${node.postCount}`);
       if (node.allCount > 0) tooltipParts.push(`${c.broadcastTitle}: ${node.allCount}`);
       title.textContent = tooltipParts.join(' · ');
 
@@ -1898,6 +1902,16 @@ export function renderGraphView(
         }
       }
       render();
+    },
+    pause(): void {
+      if (destroyed) return;
+      if (isPlaying || playTimer !== null) {
+        stopPlayTimer();
+        render();
+      }
+    },
+    isPlaying(): boolean {
+      return !destroyed && isPlaying && playTimer !== null;
     },
     destroy(): void {
       if (destroyed) return;

@@ -10,6 +10,7 @@ import {
 
 import {
   IFRAME_RATE_LIMIT_MS,
+  IFRAME_SOURCE_BURST_LIMIT,
   MAX_IFRAME_PAYLOAD_BYTES,
   NARRATOR_IFRAME_CSP,
   NARRATOR_IFRAME_SANDBOX,
@@ -462,5 +463,182 @@ describe('sanitizeNarratorView & narrator sandbox hardening', () => {
     assert.deepEqual(clean.workstreams[0].owners, ['panel-viz', 'rev-ui']);
     assert.equal(clean.risks[0].mitigation, 'Covered by adapter regression tests');
     assert.deepEqual(clean.feedback_ack, { through_seq: 18, text: 'Applied user layout feedback' });
+  });
+
+  it('applies cheap pre-parse source-wide flood rate check and never calls JSON.stringify on rejected or deep objects', () => {
+    const fakeIframeWindow = { id: 'sandbox-flood-win' };
+    let clock = 5_000;
+
+    const gate = createIframeMessageGate({
+      getExpectedSource: () => fakeIframeWindow,
+      getRosterNames: () => roster,
+      getHeadSeq: () => 25,
+      now: () => clock,
+    });
+
+    // 1. Deep / circular / getter-trap object must NEVER be walked or stringified
+    let deepTrapTouched = false;
+    const nestedTrap = {};
+    Object.defineProperty(nestedTrap, 'bomb', {
+      enumerable: true,
+      get() {
+        deepTrapTouched = true;
+        throw new Error('deep getter must never be evaluated');
+      },
+    });
+    const circular: Record<string, unknown> = {
+      source: 'agy-narrator',
+      type: 'ERROR',
+      message: nestedTrap,
+    };
+    circular.self = circular;
+
+    assert.equal(
+      gate({
+        source: fakeIframeWindow,
+        origin: 'null',
+        data: circular,
+      }),
+      null,
+    );
+    assert.equal(deepTrapTouched, false);
+
+    // 2. Top-level getter trap on event.data must be rejected without invoking getter
+    let topGetterInvoked = false;
+    const getterPayload = {};
+    Object.defineProperty(getterPayload, 'source', {
+      enumerable: true,
+      get() {
+        topGetterInvoked = true;
+        return 'agy-narrator';
+      },
+    });
+    assert.equal(
+      gate({
+        source: fakeIframeWindow,
+        origin: 'null',
+        data: getterPayload,
+      }),
+      null,
+    );
+    assert.equal(topGetterInvoked, false);
+
+    // 3. Exhaust remaining burst slots in current 250ms window, then prove event.data isn't even read!
+    clock = 6_000;
+    for (let i = 0; i < IFRAME_SOURCE_BURST_LIMIT; i += 1) {
+      gate({
+        source: fakeIframeWindow,
+        origin: 'null',
+        data: { source: 'agy-narrator', type: 'UNKNOWN_SPAM' },
+      });
+    }
+
+    let floodDataAccessed = false;
+    const floodEvent = {
+      source: fakeIframeWindow,
+      origin: 'null',
+      get data() {
+        floodDataAccessed = true;
+        return { source: 'agy-narrator', type: 'READY' };
+      },
+    };
+    assert.equal(gate(floodEvent), null);
+    assert.equal(floodDataAccessed, false);
+
+    // After rate window elapses, valid messages resume normally
+    clock += IFRAME_RATE_LIMIT_MS + 5;
+    assert.deepEqual(
+      gate({
+        source: fakeIframeWindow,
+        origin: 'null',
+        data: {
+          source: 'agy-narrator',
+          type: 'FEEDBACK_INTENT',
+          text: 'Highlight blocked tasks',
+          saveAsDefault: true,
+        },
+      }),
+      {
+        kind: 'FEEDBACK_INTENT',
+        text: 'Highlight blocked tasks',
+        saveAsDefault: true,
+      },
+    );
+  });
+
+  it('requires event.source === window.parent in inline narrator bootstrap script', () => {
+    const srcdoc = buildHardenedNarratorSrcdoc('<div id="custom">Hello</div>', {
+      colorScheme: 'dark',
+    });
+    assert.ok(srcdoc);
+    if (!srcdoc) throw new Error('expected srcdoc');
+
+    const scriptMatch = srcdoc.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch);
+    const scriptBody = scriptMatch[1];
+
+    const parentWindow = { postMessage: (_payload: unknown) => {} };
+    const messageHandlers: Array<(ev: unknown) => void> = [];
+    const appliedRootProps = new Map<string, string>();
+    const fakeRootEl = {
+      style: {
+        colorScheme: '',
+        setProperty(k: string, v: string) {
+          appliedRootProps.set(k, v);
+        },
+      },
+      setAttribute(_k: string, _v: string) {},
+    };
+    const fakeChildWindow: Record<string, unknown> = {
+      parent: parentWindow,
+      document: { documentElement: fakeRootEl },
+      addEventListener(type: string, cb: (ev: unknown) => void) {
+        if (type === 'message') messageHandlers.push(cb);
+      },
+    };
+
+    const runner = new Function('window', 'parent', 'document', scriptBody);
+    runner(fakeChildWindow, parentWindow, fakeChildWindow.document);
+
+    assert.equal(messageHandlers.length, 1);
+    const narratorApi = fakeChildWindow.narrator as {
+      onData: (cb: (view: unknown) => void) => void;
+    };
+    const receivedViews: unknown[] = [];
+    narratorApi.onData((v) => receivedViews.push(v));
+
+    // Spoofed message from same window (ev.source !== window.parent) -> MUST be ignored!
+    messageHandlers[0]({
+      source: fakeChildWindow,
+      data: {
+        source: 'agy-narrator-host',
+        type: 'DATA',
+        view: { headline: 'spoofed' },
+        theme: { colorScheme: 'light', primary: 'rgb(255, 0, 0)' },
+      },
+    });
+    assert.equal(receivedViews.length, 0);
+    assert.equal(appliedRootProps.size, 0);
+
+    // Authentic message from window.parent -> accepted for both THEME and DATA_UPDATE!
+    messageHandlers[0]({
+      source: parentWindow,
+      data: {
+        source: 'agy-narrator-host',
+        type: 'THEME',
+        theme: { colorScheme: 'light', primary: 'rgb(9, 105, 218)' },
+      },
+    });
+    assert.equal(appliedRootProps.get('--primary'), 'rgb(9, 105, 218)');
+
+    messageHandlers[0]({
+      source: parentWindow,
+      data: {
+        source: 'agy-narrator-host',
+        type: 'DATA_UPDATE',
+        view: { headline: 'authentic' },
+      },
+    });
+    assert.deepEqual(receivedViews, [{ headline: 'authentic' }]);
   });
 });

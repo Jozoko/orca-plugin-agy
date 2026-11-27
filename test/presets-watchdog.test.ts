@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 import type { SwarmSnapshot } from '../src/core/types.ts';
 import type { SwarmSnapshotView } from '../src/protocol.ts';
@@ -11,6 +15,7 @@ import {
   DEFAULT_CODEX_REVIEW_EFFORT,
   DEFAULT_CODEX_REVIEW_MODEL,
   FAST_WORKER_MODEL,
+  MAX_CODEX_SHELL_COMMAND_CHARS,
   PRESETS,
   buildCodexReviewDispatch,
   buildSwarmPresetPrompt,
@@ -18,8 +23,15 @@ import {
   buildWorkerBrief,
   detectAgyFastCliPath,
   resolvePresetId,
+  shellQuoteArg,
 } from '../src/core/presets.ts';
-import { SwarmWatchdog } from '../src/core/watchdog.ts';
+import {
+  MAX_NOTIFICATION_BODY_CHARS,
+  MAX_NOTIFICATION_TITLE_CHARS,
+  MAX_STATUS_BAR_TEXT_CHARS,
+  MAX_STATUS_BAR_TOOLTIP_CHARS,
+  SwarmWatchdog,
+} from '../src/core/watchdog.ts';
 
 describe('src/core/presets.ts', () => {
   it('detectAgyFastCliPath resolves cross-platform <home>/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs with forward slashes', async () => {
@@ -138,12 +150,12 @@ describe('src/core/presets.ts', () => {
     assert.match(brief, /\[done\]/);
   });
 
-  it('buildCodexReviewDispatch defaults to gpt-6.2-astra + xhigh and safely shell-escapes dangerous characters', () => {
+  it('buildCodexReviewDispatch defaults to gpt-6.2-astra + xhigh, uses cross-shell base64 node -e launcher, and stays <= 3900 chars', async () => {
     const dispatch = buildCodexReviewDispatch({
-      swarmTitle: `Swarm 'Alpha' $(whoami) \`rm -rf /\``,
+      swarmTitle: `Swarm 'Alpha' \u2018Typo\u2019 $(whoami) \`rm -rf /\` %PATH%`,
       branch: 'feat/mixed-swarm',
       changedFiles: ['src\\core\\presets.ts', 'src/core/watchdog.ts'],
-      extraInstructions: `Check "quotes" & 'apostrophes'\nand newlines!`,
+      extraInstructions: `Check "quotes" & 'apostrophes' \u2019unicode\u2018\nand multiline specs 🚀!`,
     });
 
     assert.equal(dispatch.agent, 'codex');
@@ -164,20 +176,105 @@ describe('src/core/presets.ts', () => {
       'xhigh',
     ]);
     assert.equal(dispatch.orcaCliArgs[12], '--spec');
-    assert.equal(dispatch.spec.includes('\n'), false);
+    assert.equal(dispatch.spec.includes('\n'), true);
     assert.match(dispatch.spec, /src\/core\/presets\.ts/);
+    assert.ok(dispatch.shellCommand.length <= MAX_CODEX_SHELL_COMMAND_CHARS);
 
+    // Must be shell-agnostic `node -e "<ASCII only>"` with zero spaces or shell expansion chars (`$`, `` ` ``, `\`, `!`, `%`, `>`, `<`)
+    assert.ok(dispatch.shellCommand.startsWith('node -e "'));
+    assert.ok(dispatch.shellCommand.endsWith('"'));
+    const innerScript = dispatch.shellCommand.slice('node -e "'.length, -1);
+    assert.equal(/["$`\\!%&|<>^\s]/.test(innerScript), false);
+    assert.equal(/^[\x21-\x7e]+$/.test(innerScript), true);
+
+    // Extract base64 payload and verify exact JSON `{ args }` round-trip equality with orcaCliArgs
+    const b64Match = /Buffer\.from\('([A-Za-z0-9+/=]+)','base64'\)/.exec(innerScript);
+    assert.ok(b64Match, 'Expected pure base64 payload inside Buffer.from(...)');
+    const decoded = JSON.parse(Buffer.from(b64Match![1], 'base64').toString('utf8')) as {
+      args: string[];
+    };
+    assert.deepEqual(decoded.args, dispatch.orcaCliArgs);
+
+    // Oversized file list (60 x 120-char paths) + huge extra instructions -> STILL <= 3900 chars (< Orca's 4096 limit)
+    const manyLongFiles = Array.from(
+      { length: 60 },
+      (_, i) => `packages/service-${i}/${'nested-dir/'.repeat(8)}file-${i}.ts`,
+    );
+    const bounded = buildCodexReviewDispatch({
+      swarmTitle: 'Massive Swarm '.repeat(30),
+      branch: 'feature/very-long-branch-name-'.repeat(10),
+      changedFiles: manyLongFiles,
+      extraInstructions: `Проверь каждую строку 🚀\n`.repeat(300),
+      locale: 'ru',
+    });
     assert.ok(
-      dispatch.shellCommand.startsWith(
-        'orca orchestration worker-start --environment local --worktree current --agent codex --model gpt-6.2-astra --effort xhigh --spec ',
-      ),
+      bounded.shellCommand.length <= MAX_CODEX_SHELL_COMMAND_CHARS,
+      `Expected <= ${MAX_CODEX_SHELL_COMMAND_CHARS}, got ${bounded.shellCommand.length}`,
     );
-    // Single-quote POSIX escaping turns internal `'` into `'\''` and wraps the whole spec in `'...'`
-    const quotedSpec = dispatch.shellCommand.slice(
-      'orca orchestration worker-start --environment local --worktree current --agent codex --model gpt-6.2-astra --effort xhigh --spec '.length,
-    );
-    assert.ok(quotedSpec.startsWith("'") && quotedSpec.endsWith("'"));
-    assert.ok(quotedSpec.includes("'\\''Alpha'\\''"));
+    const boundedB64 = /Buffer\.from\('([A-Za-z0-9+/=]+)','base64'\)/.exec(bounded.shellCommand);
+    assert.ok(boundedB64);
+    const boundedDecoded = JSON.parse(Buffer.from(boundedB64![1], 'base64').toString('utf8')) as {
+      args: string[];
+    };
+    assert.deepEqual(boundedDecoded.args, bounded.orcaCliArgs);
+
+    // PowerShell shellQuoteArg escapes both ASCII apostrophes and Unicode typographic single quotes
+    const psQuoted = shellQuoteArg(`a'b\u2018c\u2019d`, 'powershell');
+    assert.equal(psQuoted, `'a''b\u2018\u2018c\u2019\u2019d'`);
+
+    // Real cross-shell execution round-trip check using the exact `node -e "..."` pattern (cmd.exe, pwsh, and bash/sh)
+    const probeScript = `(function(p){process.stdout.write(JSON.stringify(p.args))})(JSON.parse(Buffer.from('${b64Match![1]}','base64').toString('utf8')))`;
+    const exactCommand = `node -e "${probeScript}"`;
+    const pathSep = process.platform === 'win32' ? ';' : ':';
+    const envWithNode = {
+      ...process.env,
+      PATH: `${path.dirname(process.execPath)}${pathSep}${process.env.PATH ?? ''}`,
+    };
+
+    if (process.platform === 'win32') {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-shell-roundtrip-'));
+      try {
+        const batPath = path.join(tmpDir, 'probe.cmd');
+        await fs.writeFile(batPath, `@echo off\r\n${exactCommand}\r\n`, 'utf8');
+        const cmdRes = await execFileAsync('cmd.exe', ['/d', '/c', batPath], {
+          env: envWithNode,
+          windowsHide: true,
+        });
+        assert.deepEqual(JSON.parse(cmdRes.stdout), dispatch.orcaCliArgs);
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
+
+      try {
+        const pwshRes = await execFileAsync(
+          'pwsh',
+          ['-NoProfile', '-NonInteractive', '-Command', exactCommand],
+          { env: envWithNode, windowsHide: true },
+        );
+        assert.deepEqual(JSON.parse(pwshRes.stdout), dispatch.orcaCliArgs);
+      } catch (err) {
+        if ((err as { code?: string }).code !== 'ENOENT') {
+          throw err;
+        }
+      }
+
+      try {
+        const bashRes = await execFileAsync('bash', ['-c', exactCommand], {
+          env: envWithNode,
+          windowsHide: true,
+        });
+        assert.deepEqual(JSON.parse(bashRes.stdout), dispatch.orcaCliArgs);
+      } catch (err) {
+        if ((err as { code?: string }).code !== 'ENOENT') {
+          throw err;
+        }
+      }
+    } else {
+      const shRes = await execFileAsync('/bin/sh', ['-c', exactCommand], {
+        env: envWithNode,
+      });
+      assert.deepEqual(JSON.parse(shRes.stdout), dispatch.orcaCliArgs);
+    }
   });
 });
 
@@ -270,8 +367,8 @@ describe('src/core/watchdog.ts (SwarmWatchdog)', () => {
         },
       ],
       messages: [
+        { seq: 11, agent: 'worker-share', text: '@coordinator [done] finished slice' },
         { seq: 12, agent: 'monitor', text: '@coordinator [stall] worker-quota stopped responding' },
-        { seq: 13, agent: 'worker-share', text: '@coordinator [done] finished slice' },
       ],
       narrator: {
         view: {
@@ -534,6 +631,8 @@ describe('src/core/watchdog.ts (SwarmWatchdog)', () => {
           killed: false,
           channels: ['main'],
           status: 'waiting',
+          statusConfidence: 'confirmed',
+          canResumeSafely: true,
           steps: 6,
           postCount: 2,
           unreadCount: 0,
@@ -567,6 +666,8 @@ describe('src/core/watchdog.ts (SwarmWatchdog)', () => {
           killed: false,
           channels: ['main'],
           status: 'waiting',
+          statusConfidence: 'confirmed',
+          canResumeSafely: true,
           steps: 4,
           postCount: 1,
           unreadCount: 0,
@@ -598,6 +699,8 @@ describe('src/core/watchdog.ts (SwarmWatchdog)', () => {
         },
       ],
       totalPosts: 1,
+      totalMessages: 1,
+      hasOlderMessages: false,
       channels: ['main'],
       mentionEdges: [],
       plan: null,
@@ -708,5 +811,233 @@ describe('src/core/watchdog.ts (SwarmWatchdog)', () => {
     assert.equal(dualNarratorEval.statusBar.tone, 'danger');
     assert.equal(dualNarratorEval.statusBar.text, 'Swarm: error (1)');
     assert.equal(dualNarratorEval.notifications.length, 1);
+  });
+
+  it('P2 #15, P2 #17 & P3 #26: clamps statusBar/notification limits, tracks stall/quota episode transitions & recurrence, supports markDelivered ack, watermark eviction, collision policy, and RU locale', () => {
+    // 1. Orca schema limits: statusBar.text <= 64, statusBar.tooltip <= 256, notification title <= 120, body <= 1000
+    const clampWatchdog = new SwarmWatchdog();
+    const hugeTitle = `Сверхдлинное название роя 🚀 ${'X'.repeat(400)}`;
+    const clampedEval = clampWatchdog.evaluate(
+      {
+        swarmId: 'antigravity-cli:sw-clamp',
+        title: hugeTitle,
+        members: [
+          {
+            name: 'worker-alpha',
+            status: 'waiting',
+            failure: { kind: 'quota', code: 429, stepIndex: 1, message: '429 '.repeat(400) },
+          },
+        ],
+      },
+      {
+        collisions: [
+          {
+            filePath: `src/${'very-long-segment/'.repeat(20)}file.ts`,
+            members: ['worker-alpha', 'worker-beta'],
+          },
+        ],
+      },
+      { locale: 'ru' },
+    );
+    assert.ok(clampedEval.statusBar.text.length <= MAX_STATUS_BAR_TEXT_CHARS);
+    assert.ok(clampedEval.statusBar.tooltip.length <= MAX_STATUS_BAR_TOOLTIP_CHARS);
+    assert.match(clampedEval.statusBar.text, /Рой: квота 429/);
+    assert.match(clampedEval.statusBar.tooltip, /в работе/);
+    assert.equal(clampedEval.notifications.length, 2); // quota + file-collision
+    for (const note of clampedEval.notifications) {
+      assert.ok(note.title.length <= MAX_NOTIFICATION_TITLE_CHARS);
+      assert.ok(note.body.length <= MAX_NOTIFICATION_BODY_CHARS);
+    }
+    assert.match(clampedEval.notifications[1].title, /коллизия файла/);
+
+    // 2. Stall -> progress -> stall episode transitions (historical [stall] must NOT re-assert after progress)
+    const episodeWatchdog = new SwarmWatchdog();
+    const stall1 = episodeWatchdog.evaluate({
+      swarmId: 'sw-ep',
+      title: 'Episode Test',
+      members: [
+        { name: 'coordinator', role: 'coordinator', status: 'waiting' },
+        { name: 'worker-a', status: 'waiting' },
+      ],
+      messages: [{ seq: 5, agent: 'monitor', text: '@coordinator [stall] nobody active' }],
+    });
+    assert.equal(stall1.statusBar.tone, 'warning');
+    assert.equal(stall1.notifications.length, 1);
+    assert.equal(stall1.notifications[0].key, 'stall:sw-ep:seq:5');
+
+    // Progress arrives at seq 6 -> historical stall at seq 5 is resolved!
+    const resumed = episodeWatchdog.evaluate({
+      swarmId: 'sw-ep',
+      title: 'Episode Test',
+      members: [
+        { name: 'coordinator', role: 'coordinator', status: 'waiting' },
+        { name: 'worker-a', status: 'working' },
+      ],
+      messages: [
+        { seq: 5, agent: 'monitor', text: '@coordinator [stall] nobody active' },
+        { seq: 6, agent: 'worker-a', text: '@coordinator back in action' },
+      ],
+    });
+    assert.equal(resumed.statusBar.tone, 'accent');
+    assert.equal(resumed.notifications.length, 0);
+
+    // New stall arrives at seq 10 -> fresh alert fires!
+    const stall2 = episodeWatchdog.evaluate({
+      swarmId: 'sw-ep',
+      title: 'Episode Test',
+      members: [
+        { name: 'coordinator', role: 'coordinator', status: 'waiting' },
+        { name: 'worker-a', status: 'waiting' },
+      ],
+      messages: [
+        { seq: 5, agent: 'monitor', text: '@coordinator [stall] nobody active' },
+        { seq: 6, agent: 'worker-a', text: '@coordinator back in action' },
+        { seq: 10, agent: 'monitor', text: '@coordinator [stall] stalled again' },
+      ],
+    });
+    assert.equal(stall2.statusBar.tone, 'warning');
+    assert.equal(stall2.notifications.length, 1);
+    assert.equal(stall2.notifications[0].key, 'stall:sw-ep:seq:10');
+
+    // 3. Quota recovery & genuine recurrence (both with stepIndex and without stepIndex, plus board [quota])
+    const quotaWatchdog = new SwarmWatchdog();
+    const q1 = quotaWatchdog.evaluate({
+      swarmId: 'sw-q',
+      title: 'Quota Recurrence',
+      members: [
+        {
+          name: 'worker-a',
+          status: 'waiting',
+          failure: { kind: 'quota', code: 429, stepIndex: 3, message: '429 limit' },
+        },
+      ],
+    });
+    assert.equal(q1.statusBar.tone, 'danger');
+    assert.equal(q1.notifications.length, 1);
+
+    // Recovery -> clears danger
+    const qRecovered = quotaWatchdog.evaluate({
+      swarmId: 'sw-q',
+      title: 'Quota Recurrence',
+      members: [{ name: 'worker-a', status: 'working', failure: null }],
+    });
+    assert.equal(qRecovered.statusBar.tone, 'accent');
+    assert.equal(qRecovered.notifications.length, 0);
+
+    // Genuine recurrence at new stepIndex -> MUST alert again!
+    const q2 = quotaWatchdog.evaluate({
+      swarmId: 'sw-q',
+      title: 'Quota Recurrence',
+      members: [
+        {
+          name: 'worker-a',
+          status: 'waiting',
+          failure: { kind: 'quota', code: 429, stepIndex: 9, message: '429 limit again' },
+        },
+      ],
+    });
+    assert.equal(q2.statusBar.tone, 'danger');
+    assert.equal(q2.notifications.length, 1);
+    assert.notEqual(q2.notifications[0].key, q1.notifications[0].key);
+
+    // Board [quota] resolved by later progress post does NOT stay in danger
+    const boardQuotaResolved = quotaWatchdog.evaluate({
+      swarmId: 'sw-bq',
+      title: 'Board Quota',
+      members: [{ name: 'worker-b', status: 'waiting' }],
+      messages: [
+        { seq: 4, agent: 'worker-b', text: '@coordinator [quota] low quota' },
+        { seq: 5, agent: 'worker-b', text: '@coordinator switched model and resumed' },
+      ],
+    });
+    assert.equal(boardQuotaResolved.statusBar.tone, 'neutral');
+    assert.equal(boardQuotaResolved.notifications.length, 0);
+
+    // 4. Ack-after-delivery (`autoCommitSeen: false` + `markDelivered`)
+    const ackWatchdog = new SwarmWatchdog({ autoCommitSeen: false });
+    const ackSnap = {
+      swarmId: 'sw-ack',
+      title: 'Ack Test',
+      members: [{ name: 'w1', status: 'waiting' }],
+      messages: [{ seq: 2, agent: 'monitor', text: '@coordinator [stall] stuck' }],
+    };
+    const attempt1 = ackWatchdog.evaluate(ackSnap);
+    assert.equal(attempt1.notifications.length, 1);
+    // Simulate delivered: false -> do NOT call markDelivered -> next poll retries!
+    const attempt2 = ackWatchdog.evaluate(ackSnap);
+    assert.equal(attempt2.notifications.length, 1);
+    // Simulate delivered: true -> call markDelivered -> subsequent poll suppresses!
+    ackWatchdog.markDelivered(attempt2.notifications);
+    const attempt3 = ackWatchdog.evaluate(ackSnap);
+    assert.equal(attempt3.notifications.length, 0);
+
+    // 5. Bounded cache eviction watermark prevents replaying ancient seqs (including across storage export/load)
+    const wmWatchdog = new SwarmWatchdog({ maxSeenKeys: 16 });
+    const compositeSwarmId = 'antigravity-cli:sw-wm';
+    for (let seq = 1; seq <= 30; seq += 1) {
+      const res = wmWatchdog.evaluate({
+        swarmId: compositeSwarmId,
+        title: 'Watermark Test',
+        members: [{ name: 'w1', status: 'waiting' }],
+        messages: [{ seq, agent: 'monitor', text: `@coordinator [stall] stall #${seq}` }],
+      });
+      assert.equal(res.notifications.length, 1);
+    }
+    assert.ok(wmWatchdog.getSeqWatermark(compositeSwarmId) >= 14);
+
+    // Re-evaluating an evicted ancient seq (seq: 5) MUST NOT replay!
+    const replayOld = wmWatchdog.evaluate({
+      swarmId: compositeSwarmId,
+      title: 'Watermark Test',
+      members: [{ name: 'w1', status: 'waiting' }],
+      messages: [{ seq: 5, agent: 'monitor', text: '@coordinator [stall] old stall #5' }],
+    });
+    assert.equal(replayOld.notifications.length, 0);
+
+    // Export -> load into fresh instance -> ancient seq 5 STILL suppressed, fresh seq 31 alerts!
+    const exported = wmWatchdog.exportSeenKeys();
+    const restoredWm = new SwarmWatchdog({ maxSeenKeys: 16 });
+    restoredWm.loadSeenKeys(exported);
+    assert.equal(
+      restoredWm.evaluate({
+        swarmId: compositeSwarmId,
+        title: 'Watermark Test',
+        members: [{ name: 'w1', status: 'waiting' }],
+        messages: [{ seq: 5, agent: 'monitor', text: '@coordinator [stall] old stall #5' }],
+      }).notifications.length,
+      0,
+    );
+    assert.equal(
+      restoredWm.evaluate({
+        swarmId: compositeSwarmId,
+        title: 'Watermark Test',
+        members: [{ name: 'w1', status: 'waiting' }],
+        messages: [{ seq: 31, agent: 'monitor', text: '@coordinator [stall] brand new #31' }],
+      }).notifications.length,
+      1,
+    );
+
+    // 6. Collision notification policy evaluated separately from status bar
+    const colWatchdog = new SwarmWatchdog();
+    const colSnap = {
+      swarmId: 'sw-col',
+      title: 'Collision Policy',
+      members: [{ name: 'w1', status: 'working' }],
+    };
+    const colAudit = {
+      collisions: [{ filePath: 'src/shared.ts', members: ['w1', 'w2'] }],
+    };
+    const mutedCol = colWatchdog.evaluate(colSnap, colAudit, { notifyCollisions: false });
+    assert.equal(mutedCol.statusBar.tone, 'warning');
+    assert.equal(mutedCol.statusBar.text, 'Swarm: collision (1)');
+    assert.equal(mutedCol.notifications.length, 0);
+
+    const enabledCol = colWatchdog.evaluate(colSnap, colAudit, {
+      notifyCollisions: true,
+      locale: 'en',
+    });
+    assert.equal(enabledCol.statusBar.tone, 'warning');
+    assert.equal(enabledCol.notifications.length, 1);
+    assert.equal(enabledCol.notifications[0].kind, 'file-collision');
   });
 });

@@ -3,10 +3,13 @@ import * as path from 'node:path';
 import {
   ConversationMetadataCache,
   discoverGeminiAppDirs,
+  isPathContainedInRoot,
   isSafeConversationId,
   normalizeFsPath,
   pathCompareKey,
   pathsMatchOrContained,
+  resolveContainedRealPath,
+  resolveSafeConversationChildPath,
 } from './paths.ts';
 import type {
   BoardPost,
@@ -31,6 +34,7 @@ import type {
   RawMembersFile,
   RemoteSwarmAnchor,
   ScanSwarmsOptions,
+  StatusConfidence,
   SwarmCounts,
   SwarmMember,
   SwarmPlan,
@@ -48,6 +52,8 @@ const DEFAULT_STUCK_THRESHOLD_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_VIEW_BYTES = 64 * 1024;
 const DEFAULT_TRANSCRIPT_TAIL_BYTES = 64 * 1024;
 const DEFAULT_SCAN_CONCURRENCY = 8;
+const DEFAULT_SNAPSHOT_TAIL_MESSAGES = 200;
+const DEFAULT_SNAPSHOT_MAX_BYTES = 180_000;
 const BOARD_TAIL_FINGERPRINT_BYTES = 64;
 
 const QUOTA_ERROR_RE =
@@ -115,8 +121,36 @@ interface TranscriptCacheEntry {
 interface DiscoveredSwarmLocation {
   id: string;
   appDir: string;
+  brainDir: string;
+  realBrainDir: string;
   swarmDir: string;
+  realSwarmDir: string;
   coordinatorConversationId: string;
+}
+
+interface CachedSwarmSummary {
+  membersSig: string;
+  boardSig: string;
+  anchorSig: string;
+  planSig: string;
+  convMetaSig: string;
+  transcriptPaths: string[];
+  transcriptSig: string;
+  stuckBucket: number;
+  summary: SwarmSummary;
+}
+
+interface MemberStatusDetails {
+  status: MemberStatus;
+  statusConfidence: StatusConfidence;
+  canResumeSafely: boolean;
+}
+
+interface FileStatSig {
+  exists: boolean;
+  mtimeMs: number;
+  size: number;
+  sig: string;
 }
 
 interface RawTranscriptToolCall {
@@ -142,12 +176,38 @@ interface RawTranscriptLine {
   cache_read_tokens?: number;
 }
 
+function shortDeterministicHash(input: string): string {
+  // Deterministic 32-bit FNV-1a hex hash (no external crypto dependency required)
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function normalizedBasename(normPath: string): string {
+  const parts = normPath.split('/').filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : 'agy';
+}
+
+function truncateCodePointSafe(text: string, maxLen: number): string {
+  if (maxLen <= 0) return '';
+  if (text.length <= maxLen) return text;
+  if (maxLen === 1) return '…';
+  let cut = maxLen - 1;
+  const lastCode = text.charCodeAt(cut - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 1) {
+    cut -= 1;
+  }
+  return `${text.slice(0, cut).trimEnd()}…`;
+}
+
 function sanitizeText(raw: unknown, maxLen: number): string {
   if (typeof raw !== 'string') return '';
   // Strip C0/C1 control characters except \n and \t
   const cleaned = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '').trim();
-  if (cleaned.length <= maxLen) return cleaned;
-  return `${cleaned.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+  return truncateCodePointSafe(cleaned, maxLen);
 }
 
 function unwrapJsonQuotedString(value: unknown): string {
@@ -589,7 +649,11 @@ export function analyzeTranscriptLines(
   records: RawTranscriptLine[],
   mtimeMs: number,
   size: number,
+  options?: { fromWindowStart?: boolean; unparseableTail?: boolean },
 ): TranscriptAnalysis {
+  const fromWindowStart = Boolean(options?.fromWindowStart);
+  const unparseableTail = Boolean(options?.unparseableTail);
+
   if (records.length === 0) {
     return {
       exists: true,
@@ -597,6 +661,8 @@ export function analyzeTranscriptLines(
       size,
       steps: 0,
       statusFromTranscript: null,
+      conclusive: false,
+      unparseableTail,
       activity: null,
       lastStepAt: null,
       lastModel: null,
@@ -693,12 +759,12 @@ export function analyzeTranscriptLines(
 
   // Inspect newest turn from lastPlannerIdx onward
   let statusFromTranscript: 'working' | 'waiting' | null = null;
+  let conclusive = false;
   let activity: string | null = null;
   let failure: MemberFailure | null = null;
 
   const lastRec = records[records.length - 1];
   const lastRecType = typeof lastRec.type === 'string' ? lastRec.type : '';
-  const lastRecStatus = typeof lastRec.status === 'string' ? lastRec.status : '';
 
   // Check for unrecovered failure at/after the newest planner step
   const checkStart = lastPlannerIdx >= 0 ? lastPlannerIdx : 0;
@@ -731,12 +797,22 @@ export function analyzeTranscriptLines(
     }
   }
 
-  if (lastPlannerIdx < 0) {
-    // Only SYSTEM_MESSAGE / USER_INPUT / ERROR_MESSAGE so far
+  if (unparseableTail) {
+    // Terminal record at EOF was oversized/truncated/corrupt: never trust older lines as idle/waiting!
+    statusFromTranscript = null;
+    conclusive = false;
+  } else if (lastPlannerIdx < 0) {
     if (lastRecType === 'ERROR_MESSAGE') {
       statusFromTranscript = 'waiting';
+      conclusive = true;
+    } else if (fromWindowStart) {
+      // Tail window started mid-file and contains no PLANNER_RESPONSE: status is inconclusive
+      statusFromTranscript = null;
+      conclusive = false;
     } else {
+      // Only SYSTEM_MESSAGE / USER_INPUT from start of file -> turn in progress
       statusFromTranscript = 'working';
+      conclusive = true;
     }
   } else {
     const plannerRec = records[lastPlannerIdx];
@@ -766,13 +842,17 @@ export function analyzeTranscriptLines(
 
     if (hasNewWakeAfterPlanner) {
       statusFromTranscript = lastRecType === 'ERROR_MESSAGE' ? 'waiting' : 'working';
+      conclusive = true;
     } else if (lastRecType === 'ERROR_MESSAGE') {
       statusFromTranscript = 'waiting';
+      conclusive = true;
     } else if (plannerStatus !== 'DONE') {
       statusFromTranscript = 'working';
+      conclusive = true;
     } else if (toolCalls.length === 0) {
       // Final reply with no tool calls -> turn ended -> waiting
       statusFromTranscript = 'waiting';
+      conclusive = true;
     } else {
       // Tool batch: parked if batch contains swarm_wait AND its result step is DONE
       const waitCallIndex = toolCalls.findIndex((tc) => tc?.name === 'swarm_wait');
@@ -797,12 +877,14 @@ export function analyzeTranscriptLines(
           explicitWaitDone;
 
         statusFromTranscript = waitIsDone ? 'waiting' : 'working';
+        conclusive = true;
         if (waitIsDone && toolCalls.every((tc) => tc?.name === 'swarm_wait' || tc?.name === 'post_message')) {
           activity = 'swarm_wait';
         }
       } else {
         // Non-wait tool batch: agent is working (tools running or model preparing next turn)
         statusFromTranscript = 'working';
+        conclusive = true;
       }
     }
   }
@@ -813,6 +895,8 @@ export function analyzeTranscriptLines(
     size,
     steps,
     statusFromTranscript,
+    conclusive,
+    unparseableTail,
     activity,
     lastStepAt,
     lastModel,
@@ -870,6 +954,8 @@ export class SwarmStore {
   private readonly stuckThresholdMs: number;
   private readonly maxViewBytes: number;
   private readonly transcriptTailBytes: number;
+  private readonly defaultTailMessages: number;
+  private readonly defaultMaxSnapshotBytes: number;
 
   private readonly metadataCache: ConversationMetadataCache = new ConversationMetadataCache();
   private readonly membersCache: Map<string, CachedJson<RawMembersFile>> = new Map();
@@ -879,7 +965,12 @@ export class SwarmStore {
   private readonly viewHtmlCache: Map<string, CachedHtml> = new Map();
   private readonly boardCache: Map<string, BoardCacheEntry> = new Map();
   private readonly transcriptCache: Map<string, TranscriptCacheEntry> = new Map();
+  private readonly summaryCache: Map<string, CachedSwarmSummary> = new Map();
   private readonly locationById: Map<string, DiscoveredSwarmLocation> = new Map();
+  private readonly locationsByConvId: Map<string, DiscoveredSwarmLocation[]> = new Map();
+  private readonly fileLocks: Map<string, Promise<void>> = new Map();
+  private hasDiscovered = false;
+  private cacheGeneration = 0;
 
   constructor(options?: SwarmStoreOptions) {
     this.homeDir = options?.homeDir;
@@ -888,9 +979,12 @@ export class SwarmStore {
     this.stuckThresholdMs = options?.stuckThresholdMs ?? DEFAULT_STUCK_THRESHOLD_MS;
     this.maxViewBytes = options?.maxViewBytes ?? DEFAULT_MAX_VIEW_BYTES;
     this.transcriptTailBytes = options?.transcriptTailBytes ?? DEFAULT_TRANSCRIPT_TAIL_BYTES;
+    this.defaultTailMessages = options?.defaultTailMessages ?? DEFAULT_SNAPSHOT_TAIL_MESSAGES;
+    this.defaultMaxSnapshotBytes = options?.defaultMaxSnapshotBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES;
   }
 
   clearCaches(): void {
+    this.cacheGeneration += 1;
     this.metadataCache.clear();
     this.membersCache.clear();
     this.planCache.clear();
@@ -899,14 +993,37 @@ export class SwarmStore {
     this.viewHtmlCache.clear();
     this.boardCache.clear();
     this.transcriptCache.clear();
+    this.summaryCache.clear();
     this.locationById.clear();
+    this.locationsByConvId.clear();
+    this.hasDiscovered = false;
+  }
+
+  private async withFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+    const key = pathCompareKey(normalizeFsPath(filePath));
+    const prev = this.fileLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate, () => gate);
+    this.fileLocks.set(key, tail);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.fileLocks.get(key) === tail) {
+        this.fileLocks.delete(key);
+      }
+    }
   }
 
   async scanSwarms(options?: ScanSwarmsOptions): Promise<SwarmSummary[]> {
     const locations = await this.discoverSwarmLocations();
-    const snapshots = await mapConcurrent(locations, DEFAULT_SCAN_CONCURRENCY, async (loc) => {
+    const rawSummaries = await mapConcurrent(locations, DEFAULT_SCAN_CONCURRENCY, async (loc) => {
       try {
-        return await this.buildSnapshotForLocation(loc, { tailMessages: 0 });
+        return await this.getOrBuildSummaryForLocation(loc);
       } catch {
         return null;
       }
@@ -916,9 +1033,8 @@ export class SwarmStore {
     const workspaceFilter = options?.workspacePath?.trim() || null;
     const includeHistorical = options?.includeHistorical !== false;
 
-    for (const snap of snapshots) {
-      if (!snap) continue;
-      const summary = snap.summary;
+    for (const summary of rawSummaries) {
+      if (!summary) continue;
       if (!includeHistorical && !summary.active) continue;
       if (workspaceFilter) {
         const matchesWorkspace = summary.workspacePaths.some((wp) =>
@@ -942,28 +1058,67 @@ export class SwarmStore {
   }
 
   async getSnapshot(
-    swarmIdOrDir: string,
+    swarmId: string,
     options?: GetSnapshotOptions,
   ): Promise<SwarmSnapshot | null> {
-    const location = await this.resolveSwarmLocation(swarmIdOrDir);
+    const location = await this.resolveSwarmLocation(swarmId);
+    if (!location) return null;
+    return this.buildSnapshotForLocation(location, options);
+  }
+
+  /**
+   * Explicit internal helper for trusted callers that already hold a local
+   * `.system_generated/swarm` directory path. Never exposed via opaque `swarmId`.
+   */
+  async getSnapshotFromDir(
+    swarmDir: string,
+    options?: GetSnapshotOptions,
+  ): Promise<SwarmSnapshot | null> {
+    const location = await this.resolveDirectSwarmDir(swarmDir);
     if (!location) return null;
     return this.buildSnapshotForLocation(location, options);
   }
 
   async getMemberTranscript(
-    swarmIdOrDir: string,
+    swarmId: string,
     memberName: string,
     maxSteps = 30,
   ): Promise<MemberTranscriptResult | null> {
-    const location = await this.resolveSwarmLocation(swarmIdOrDir);
+    const location = await this.resolveSwarmLocation(swarmId);
     if (!location) return null;
+    return this.buildMemberTranscriptForLocation(location, memberName, maxSteps);
+  }
 
-    const membersPath = path.join(location.swarmDir, 'members.json');
-    const membersCached = await this.readCachedJsonFile<RawMembersFile>(
-      membersPath,
-      this.membersCache,
-      (raw) => (raw && typeof raw === 'object' ? (raw as RawMembersFile) : {}),
+  /**
+   * Explicit internal helper for trusted callers reading a member transcript from
+   * a direct `.system_generated/swarm` directory path.
+   */
+  async getMemberTranscriptFromDir(
+    swarmDir: string,
+    memberName: string,
+    maxSteps = 30,
+  ): Promise<MemberTranscriptResult | null> {
+    const location = await this.resolveDirectSwarmDir(swarmDir);
+    if (!location) return null;
+    return this.buildMemberTranscriptForLocation(location, memberName, maxSteps);
+  }
+
+  private async buildMemberTranscriptForLocation(
+    location: DiscoveredSwarmLocation,
+    memberName: string,
+    maxSteps = 30,
+  ): Promise<MemberTranscriptResult | null> {
+    const membersPath = await resolveContainedRealPath(
+      location.realSwarmDir,
+      path.join(location.realSwarmDir, 'members.json'),
     );
+    const membersCached = membersPath
+      ? await this.readCachedJsonFile<RawMembersFile>(
+          membersPath,
+          this.membersCache,
+          (raw) => (raw && typeof raw === 'object' ? (raw as RawMembersFile) : {}),
+        )
+      : null;
     const rawMembers = membersCached?.data.members ?? {};
 
     let resolvedName = memberName;
@@ -981,14 +1136,20 @@ export class SwarmStore {
 
     const convId = typeof rawMember.conversation_id === 'string' ? rawMember.conversation_id : '';
     const transcriptPath = isSafeConversationId(convId)
-      ? path.join(location.appDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl')
-      : '';
+      ? await resolveSafeConversationChildPath(
+          location.brainDir,
+          convId,
+          '.system_generated',
+          'logs',
+          'transcript.jsonl',
+        )
+      : null;
 
     const analysis = transcriptPath
       ? await this.readTranscriptTail(transcriptPath)
       : this.emptyTranscriptAnalysis();
 
-    const status = this.computeMemberStatus(rawMember, analysis);
+    const statusDetails = this.computeMemberStatusDetails(rawMember, analysis);
     const clampedMax = Math.max(1, Math.min(200, Math.floor(maxSteps)));
     const recentSteps = analysis.recentSteps.slice(-clampedMax);
 
@@ -996,9 +1157,11 @@ export class SwarmStore {
       swarmId: location.id,
       memberName: resolvedName,
       conversationId: convId,
-      transcriptPath,
+      transcriptPath: transcriptPath ?? '',
       exists: analysis.exists,
-      status,
+      status: statusDetails.status,
+      statusConfidence: statusDetails.statusConfidence,
+      canResumeSafely: statusDetails.canResumeSafely,
       steps: analysis.steps,
       activity: analysis.activity,
       failure: analysis.failure,
@@ -1013,14 +1176,41 @@ export class SwarmStore {
     return discoverGeminiAppDirs(this.homeDir);
   }
 
+  private computeAppDirSlugs(appDirs: readonly string[]): Map<string, string> {
+    const baseCounts = new Map<string, number>();
+    const rawBases = new Map<string, string>();
+    for (const appDir of appDirs) {
+      const norm = normalizeFsPath(appDir);
+      const base = normalizedBasename(norm).replace(/[:/\\\0\s]+/g, '_');
+      rawBases.set(appDir, base);
+      const key = base.toLowerCase();
+      baseCounts.set(key, (baseCounts.get(key) ?? 0) + 1);
+    }
+
+    const slugs = new Map<string, string>();
+    for (const appDir of appDirs) {
+      const base = rawBases.get(appDir) ?? 'agy';
+      if ((baseCounts.get(base.toLowerCase()) ?? 0) > 1) {
+        const hash = shortDeterministicHash(pathCompareKey(normalizeFsPath(appDir)));
+        slugs.set(appDir, `${base}-${hash}`);
+      } else {
+        slugs.set(appDir, base);
+      }
+    }
+    return slugs;
+  }
+
   private async discoverSwarmLocations(): Promise<DiscoveredSwarmLocation[]> {
     const appDirs = await this.getAppDirs();
+    const slugs = this.computeAppDirSlugs(appDirs);
     const locations: DiscoveredSwarmLocation[] = [];
 
     for (const appDir of appDirs) {
       const brainDir = path.join(appDir, 'brain');
+      let realBrainDir: string;
       let convDirs: string[];
       try {
+        realBrainDir = await fs.realpath(brainDir);
         const entries = await fs.readdir(brainDir, { withFileTypes: true });
         convDirs = entries
           .filter(
@@ -1032,17 +1222,29 @@ export class SwarmStore {
         continue;
       }
 
+      const appSlug = slugs.get(appDir) ?? 'agy';
       const found = await mapConcurrent(convDirs, DEFAULT_SCAN_CONCURRENCY, async (convName) => {
-        const swarmDir = path.join(brainDir, convName, '.system_generated', 'swarm');
+        const realSwarmDir = await resolveSafeConversationChildPath(
+          brainDir,
+          convName,
+          '.system_generated',
+          'swarm',
+        );
+        if (!realSwarmDir) return null;
+
         const hasSwarm =
-          (await this.fileExists(path.join(swarmDir, 'members.json'))) ||
-          (await this.fileExists(path.join(swarmDir, 'board.jsonl'))) ||
-          (await this.fileExists(path.join(swarmDir, 'swarm.json')));
+          (await this.containedFileExists(realSwarmDir, 'members.json')) ||
+          (await this.containedFileExists(realSwarmDir, 'board.jsonl')) ||
+          (await this.containedFileExists(realSwarmDir, 'swarm.json'));
         if (!hasSwarm) return null;
+
         return {
-          id: convName,
+          id: `${appSlug}:${convName}`,
           appDir,
-          swarmDir,
+          brainDir,
+          realBrainDir,
+          swarmDir: realSwarmDir,
+          realSwarmDir,
           coordinatorConversationId: convName,
         } satisfies DiscoveredSwarmLocation;
       });
@@ -1050,85 +1252,500 @@ export class SwarmStore {
       for (const loc of found) {
         if (!loc) continue;
         locations.push(loc);
-        this.locationById.set(loc.id, loc);
       }
     }
+
+    // Rebuild discovery indices cleanly so deleted swarms do not linger and multi-root collisions never overwrite.
+    this.locationById.clear();
+    this.locationsByConvId.clear();
+    for (const loc of locations) {
+      this.locationById.set(loc.id, loc);
+      const list = this.locationsByConvId.get(loc.coordinatorConversationId) ?? [];
+      list.push(loc);
+      this.locationsByConvId.set(loc.coordinatorConversationId, list);
+    }
+    this.hasDiscovered = true;
 
     return locations;
   }
 
-  private async resolveSwarmLocation(swarmIdOrDir: string): Promise<DiscoveredSwarmLocation | null> {
-    const trimmed = swarmIdOrDir.trim();
+  private async resolveDirectSwarmDir(swarmDir: string): Promise<DiscoveredSwarmLocation | null> {
+    const trimmed = swarmDir.trim();
+    if (!trimmed || trimmed.includes('\0')) return null;
+
+    const candidateDir = path.resolve(trimmed);
+    if (!(await this.dirExists(candidateDir))) return null;
+
+    let realSwarmDir: string;
+    try {
+      realSwarmDir = await fs.realpath(candidateDir);
+    } catch {
+      return null;
+    }
+
+    const sysGenDir = path.dirname(realSwarmDir);
+    const convDir = path.dirname(sysGenDir);
+    const brainDir = path.dirname(convDir);
+    const appDir = path.dirname(brainDir);
+    const coordId = path.basename(convDir);
+    if (!isSafeConversationId(coordId)) return null;
+
+    let realBrainDir: string;
+    try {
+      realBrainDir = await fs.realpath(brainDir);
+    } catch {
+      return null;
+    }
+    if (!isPathContainedInRoot(realBrainDir, realSwarmDir)) return null;
+
+    const appSlug = normalizedBasename(normalizeFsPath(appDir)).replace(/[:/\\\0\s]+/g, '_');
+    return {
+      id: `${appSlug}:${coordId}`,
+      appDir,
+      brainDir,
+      realBrainDir,
+      swarmDir: realSwarmDir,
+      realSwarmDir,
+      coordinatorConversationId: coordId,
+    };
+  }
+
+  private async resolveSwarmLocation(swarmId: string): Promise<DiscoveredSwarmLocation | null> {
+    const trimmed = typeof swarmId === 'string' ? swarmId.trim() : '';
     if (!trimmed) return null;
 
-    // 1. Direct cache lookup by swarm ID
-    const cached = this.locationById.get(trimmed);
-    if (cached && (await this.dirExists(cached.swarmDir))) {
-      return cached;
+    // Never accept raw filesystem paths or traversal strings as opaque swarmId!
+    if (
+      trimmed === '.' ||
+      trimmed === '..' ||
+      trimmed.includes('/') ||
+      trimmed.includes('\\') ||
+      trimmed.includes('\0') ||
+      /[\u0000-\u001F\u007F-\u009F]/.test(trimmed)
+    ) {
+      return null;
     }
 
-    // 2. Direct path to `.system_generated/swarm` directory
-    if (trimmed.includes('/') || trimmed.includes('\\')) {
-      const candidateDir = path.resolve(trimmed);
-      if (await this.dirExists(candidateDir)) {
-        // Expect <appDir>/brain/<coordConv>/.system_generated/swarm
-        const sysGenDir = path.dirname(candidateDir);
-        const convDir = path.dirname(sysGenDir);
-        const brainDir = path.dirname(convDir);
-        const appDir = path.dirname(brainDir);
-        const coordId = path.basename(convDir);
-        const loc: DiscoveredSwarmLocation = {
-          id: coordId,
-          appDir,
-          swarmDir: candidateDir,
-          coordinatorConversationId: coordId,
-        };
-        this.locationById.set(loc.id, loc);
-        return loc;
+    const verifyLocationStillContained = async (
+      loc: DiscoveredSwarmLocation,
+    ): Promise<DiscoveredSwarmLocation | null> => {
+      const realSwarmDir = await resolveSafeConversationChildPath(
+        loc.brainDir,
+        loc.coordinatorConversationId,
+        '.system_generated',
+        'swarm',
+      );
+      if (!realSwarmDir) return null;
+      return realSwarmDir === loc.realSwarmDir ? loc : { ...loc, swarmDir: realSwarmDir, realSwarmDir };
+    };
+
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx !== -1) {
+      // Composite opaque ID: `<appDirSlug>:<coordConvId>`
+      const slugPart = trimmed.slice(0, colonIdx);
+      const convPart = trimmed.slice(colonIdx + 1);
+      if (!slugPart || !isSafeConversationId(convPart) || convPart.includes(':')) {
+        return null;
       }
+
+      const cached = this.locationById.get(trimmed);
+      if (cached) {
+        const verified = await verifyLocationStillContained(cached);
+        if (verified) return verified;
+      }
+
+      await this.discoverSwarmLocations();
+      const discovered = this.locationById.get(trimmed);
+      return discovered ? verifyLocationStillContained(discovered) : null;
     }
 
-    // 3. Direct check across appDirs when ID is safe
-    if (isSafeConversationId(trimmed)) {
-      const appDirs = await this.getAppDirs();
-      for (const appDir of appDirs) {
-        const swarmDir = path.join(appDir, 'brain', trimmed, '.system_generated', 'swarm');
-        if (await this.dirExists(swarmDir)) {
-          const loc: DiscoveredSwarmLocation = {
-            id: trimmed,
-            appDir,
-            swarmDir,
-            coordinatorConversationId: trimmed,
-          };
-          this.locationById.set(loc.id, loc);
-          return loc;
+    // Bare `<coordConvId>`: accept ONLY if safe AND unambiguous across ALL discovered AGY roots!
+    if (!isSafeConversationId(trimmed)) {
+      return null;
+    }
+
+    if (!this.hasDiscovered || !this.locationsByConvId.has(trimmed)) {
+      await this.discoverSwarmLocations();
+    }
+
+    let matches = this.locationsByConvId.get(trimmed) ?? [];
+    if (matches.length === 1) {
+      const verified = await verifyLocationStillContained(matches[0]);
+      if (verified) return verified;
+      // Directory vanished or changed -> refresh once
+      await this.discoverSwarmLocations();
+      matches = this.locationsByConvId.get(trimmed) ?? [];
+    }
+
+    // Ambiguous duplicate across multiple roots -> reject explicitly
+    if (matches.length !== 1) {
+      return null;
+    }
+
+    return verifyLocationStillContained(matches[0]);
+  }
+
+  private async statFileSig(dir: string, filename: string): Promise<FileStatSig> {
+    const resolved = await resolveContainedRealPath(dir, path.join(dir, filename));
+    if (!resolved) {
+      return { exists: false, mtimeMs: 0, size: 0, sig: 'missing' };
+    }
+    try {
+      const st = await fs.stat(resolved);
+      if (!st.isFile()) {
+        return { exists: false, mtimeMs: 0, size: 0, sig: 'missing' };
+      }
+      return {
+        exists: true,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        sig: `${st.mtimeMs}:${st.size}:${st.ino}`,
+      };
+    } catch {
+      return { exists: false, mtimeMs: 0, size: 0, sig: 'missing' };
+    }
+  }
+
+  private async statPathListSig(paths: readonly string[]): Promise<string> {
+    if (paths.length === 0) return '';
+    const parts = await Promise.all(
+      paths.map(async (p) => {
+        try {
+          const st = await fs.stat(p);
+          return `${st.mtimeMs}:${st.size}`;
+        } catch {
+          return 'missing';
+        }
+      }),
+    );
+    return parts.join('|');
+  }
+
+  private async getOrBuildSummaryForLocation(loc: DiscoveredSwarmLocation): Promise<SwarmSummary> {
+    const cacheKey = pathCompareKey(normalizeFsPath(loc.realSwarmDir));
+    const gen = this.cacheGeneration;
+
+    const [membersStat, boardStat, anchorStat, planStat, convMeta] = await Promise.all([
+      this.statFileSig(loc.realSwarmDir, 'members.json'),
+      this.statFileSig(loc.realSwarmDir, 'board.jsonl'),
+      this.statFileSig(loc.realSwarmDir, 'swarm.json'),
+      this.statFileSig(loc.realSwarmDir, 'plan.json'),
+      this.metadataCache.getConversation(loc.appDir, loc.coordinatorConversationId),
+    ]);
+
+    const convMetaSig = convMeta
+      ? `${convMeta.updatedAtMs ?? 0}:${convMeta.title}:${convMeta.workspacePaths.join('\u0000')}`
+      : 'none';
+
+    const cached = this.summaryCache.get(cacheKey);
+    if (
+      cached &&
+      cached.membersSig === membersStat.sig &&
+      cached.boardSig === boardStat.sig &&
+      cached.anchorSig === anchorStat.sig &&
+      cached.planSig === planStat.sig &&
+      cached.convMetaSig === convMetaSig
+    ) {
+      if (!cached.summary.active) {
+        return cached.summary;
+      }
+      const currentStuckBucket =
+        cached.summary.counts.working > 0 ? Math.floor(this.now() / 60_000) : 0;
+      if (currentStuckBucket === cached.stuckBucket) {
+        const transcriptSig = await this.statPathListSig(cached.transcriptPaths);
+        if (transcriptSig === cached.transcriptSig) {
+          return cached.summary;
         }
       }
     }
 
-    // 4. Refresh discovery cache and re-check
-    await this.discoverSwarmLocations();
-    return this.locationById.get(trimmed) ?? null;
+    const built = await this.buildSummaryForLocation(loc, convMeta);
+    if (gen === this.cacheGeneration) {
+      this.summaryCache.set(cacheKey, {
+        membersSig: membersStat.sig,
+        boardSig: boardStat.sig,
+        anchorSig: anchorStat.sig,
+        planSig: planStat.sig,
+        convMetaSig,
+        transcriptPaths: built.transcriptPaths,
+        transcriptSig: built.transcriptSig,
+        stuckBucket: built.summary.counts.working > 0 ? Math.floor(this.now() / 60_000) : 0,
+        summary: built.summary,
+      });
+    }
+    return built.summary;
+  }
+
+  private async buildSummaryForLocation(
+    loc: DiscoveredSwarmLocation,
+    convMeta: Awaited<ReturnType<ConversationMetadataCache['getConversation']>>,
+  ): Promise<{ summary: SwarmSummary; transcriptPaths: string[]; transcriptSig: string }> {
+    const [membersPath, boardPath, anchorPath] = await Promise.all([
+      resolveContainedRealPath(loc.realSwarmDir, path.join(loc.realSwarmDir, 'members.json')),
+      resolveContainedRealPath(loc.realSwarmDir, path.join(loc.realSwarmDir, 'board.jsonl')),
+      resolveContainedRealPath(loc.realSwarmDir, path.join(loc.realSwarmDir, 'swarm.json')),
+    ]);
+
+    const [membersCached, boardData, anchorCached] = await Promise.all([
+      membersPath
+        ? this.readCachedJsonFile<RawMembersFile>(membersPath, this.membersCache, (raw) =>
+            raw && typeof raw === 'object' ? (raw as RawMembersFile) : {},
+          )
+        : Promise.resolve(null),
+      boardPath
+        ? this.readBoardIncremental(boardPath)
+        : Promise.resolve({ posts: [], headSeq: 0, channels: new Set(['main']), mtimeMs: 0 }),
+      anchorPath
+        ? this.readCachedJsonFile<RemoteSwarmAnchor | null>(anchorPath, this.anchorCache, (raw) =>
+            parseRemoteAnchor(raw, loc.id),
+          )
+        : Promise.resolve(null),
+    ]);
+
+    const rawMembersMap = membersCached?.data.members ?? {};
+    const allPosts = boardData.posts;
+    const boardHeadSeq = boardData.headSeq;
+
+    const donePostedByAgent = new Set<string>();
+    for (const post of allPosts) {
+      if (post.hasDoneMarker) {
+        donePostedByAgent.add(post.agent);
+      }
+    }
+
+    const memberEntries = Object.entries(rawMembersMap);
+    const activeTranscriptPaths: string[] = [];
+    const transcriptResults = await mapConcurrent(
+      memberEntries,
+      DEFAULT_SCAN_CONCURRENCY,
+      async ([name, raw]) => {
+        const convId = typeof raw?.conversation_id === 'string' ? raw.conversation_id : '';
+        const tPath = isSafeConversationId(convId)
+          ? await resolveSafeConversationChildPath(
+              loc.brainDir,
+              convId,
+              '.system_generated',
+              'logs',
+              'transcript.jsonl',
+            )
+          : null;
+        if (!tPath) {
+          return { name, tPath: null as string | null, analysis: this.emptyTranscriptAnalysis() };
+        }
+        const analysis = await this.readTranscriptTail(tPath);
+        return { name, tPath, analysis };
+      },
+    );
+
+    const transcriptByMember = new Map<string, TranscriptAnalysis>();
+    for (const item of transcriptResults) {
+      transcriptByMember.set(item.name, item.analysis);
+    }
+
+    const members: SwarmMember[] = [];
+    let latestMemberMtimeMs = 0;
+
+    for (const [name, rawEntry] of memberEntries) {
+      const raw = rawEntry ?? {};
+      const analysis = transcriptByMember.get(name) ?? this.emptyTranscriptAnalysis();
+      if (analysis.exists && analysis.mtimeMs > latestMemberMtimeMs) {
+        latestMemberMtimeMs = analysis.mtimeMs;
+      }
+      const statusDetails = this.computeMemberStatusDetails(raw, analysis);
+      const convId = typeof raw.conversation_id === 'string' ? raw.conversation_id : '';
+      if (statusDetails.status !== 'killed' && isSafeConversationId(convId)) {
+        // Track candidate transcript path even if not created yet so initial transcript write invalidates cache
+        activeTranscriptPaths.push(
+          path.join(loc.realBrainDir, convId, '.system_generated', 'logs', 'transcript.jsonl'),
+        );
+      }
+      const role = typeof raw.role === 'string' && raw.role.trim() ? raw.role.trim() : 'worker';
+      const workspaceMode = parseWorkspaceMode(raw.workspace_mode);
+      const rawWorkspacePath =
+        typeof raw.workspace === 'string' && raw.workspace.trim() ? raw.workspace.trim() : null;
+      const workspacePath = rawWorkspacePath ? normalizeFsPath(rawWorkspacePath) : null;
+      const phase = typeof raw.phase === 'string' && raw.phase.trim() ? raw.phase.trim() : 'RUNNING';
+      const killed = Boolean(raw.killed) || phase.toUpperCase() === 'KILLED';
+
+      members.push({
+        name,
+        conversationId: convId,
+        role,
+        addedBy: null,
+        parent: null,
+        children: [],
+        model: 'unknown',
+        desiredModel: null,
+        appliedModel: null,
+        workspaceMode,
+        workspacePath,
+        rawWorkspacePath,
+        phase,
+        desiredState:
+          typeof raw.desired_state === 'string' && raw.desired_state.trim()
+            ? raw.desired_state.trim()
+            : null,
+        wakeMode:
+          typeof raw.wake_mode === 'string' && raw.wake_mode.trim() ? raw.wake_mode.trim() : null,
+        waitSince: 0,
+        lastReadSeq: 0,
+        lastNudgedSeq: 0,
+        killed,
+        channels: ['main'],
+        status: statusDetails.status,
+        statusConfidence: statusDetails.statusConfidence,
+        canResumeSafely: statusDetails.canResumeSafely,
+        steps: analysis.steps,
+        postCount: 0,
+        unreadCount: 0,
+        lastPostSeq: null,
+        lastPostTime: null,
+        activity:
+          statusDetails.status === 'killed' || statusDetails.status === 'stopped'
+            ? null
+            : analysis.activity,
+        donePosted: donePostedByAgent.has(name),
+        failure: statusDetails.status === 'killed' ? null : analysis.failure,
+        transcriptMtimeMs: analysis.exists ? analysis.mtimeMs : null,
+        lastStepAt: analysis.lastStepAt,
+      });
+    }
+
+    const counts: SwarmCounts = {
+      total: members.length,
+      alive: 0,
+      working: 0,
+      waiting: 0,
+      stopped: 0,
+      killed: 0,
+      done: 0,
+      failed: 0,
+    };
+    for (const m of members) {
+      if (m.status === 'working') {
+        counts.working += 1;
+        counts.alive += 1;
+      } else if (m.status === 'waiting') {
+        counts.waiting += 1;
+        counts.alive += 1;
+      } else if (m.status === 'stopped') {
+        counts.stopped += 1;
+      } else {
+        counts.killed += 1;
+      }
+      if (m.donePosted) counts.done += 1;
+      if (m.failure) counts.failed += 1;
+    }
+
+    const systemAttention = this.computeSystemAttention(members, allPosts);
+    const coordinator =
+      members.find((m) => m.role === 'coordinator' || m.name === 'coordinator') ?? null;
+    const coordinatorDone = coordinator?.donePosted ?? false;
+    const active = counts.working > 0 || (counts.waiting > 0 && !coordinatorDone);
+
+    const workspacePaths: string[] = [];
+    const seenWp = new Set<string>();
+    const addWp = (wp: string): void => {
+      const norm = normalizeFsPath(wp);
+      if (!norm) return;
+      const key = pathCompareKey(norm);
+      if (!seenWp.has(key)) {
+        seenWp.add(key);
+        workspacePaths.push(norm);
+      }
+    };
+    if (convMeta) {
+      for (const wp of convMeta.workspacePaths) addWp(wp);
+    }
+    if (workspacePaths.length === 0) {
+      for (const m of members) {
+        if (m.workspaceMode === 'inherit' && m.workspacePath) {
+          addWp(m.workspacePath);
+        }
+      }
+    }
+
+    let title = sanitizeText(membersCached?.data.title, 200);
+    if (!title) {
+      // Only read plan.json if members.json has no title
+      const planPath = await resolveContainedRealPath(
+        loc.realSwarmDir,
+        path.join(loc.realSwarmDir, 'plan.json'),
+      );
+      const planCached = planPath
+        ? await this.readCachedJsonFile<SwarmPlan | null>(planPath, this.planCache, sanitizePlan)
+        : null;
+      title =
+        planCached?.data?.goal.title ||
+        sanitizeText(convMeta?.title, 200) ||
+        loc.coordinatorConversationId.slice(0, 8);
+    }
+
+    const lastPostTimeMs =
+      allPosts.length > 0 ? parseTimeMs(allPosts[allPosts.length - 1].time) : 0;
+    const updatedAtMs = Math.max(
+      membersCached?.mtimeMs ?? 0,
+      boardData.mtimeMs,
+      latestMemberMtimeMs,
+      convMeta?.updatedAtMs ?? 0,
+      lastPostTimeMs,
+    );
+    const updatedAt =
+      updatedAtMs > 0 ? new Date(updatedAtMs).toISOString() : new Date(0).toISOString();
+
+    activeTranscriptPaths.sort((a, b) => a.localeCompare(b));
+    const transcriptSig = active ? await this.statPathListSig(activeTranscriptPaths) : '';
+
+    return {
+      summary: {
+        id: loc.id,
+        swarmDir: loc.swarmDir,
+        appDir: loc.appDir,
+        coordinatorConversationId: loc.coordinatorConversationId,
+        title,
+        workspacePaths,
+        updatedAt,
+        updatedAtMs,
+        headSeq: boardHeadSeq,
+        active,
+        counts,
+        hasAttention: systemAttention.length > 0,
+        highestAttentionSeverity: highestSeverity(systemAttention),
+        remote: anchorCached?.data ?? null,
+      },
+      transcriptPaths: activeTranscriptPaths,
+      transcriptSig,
+    };
   }
 
   private async buildSnapshotForLocation(
     loc: DiscoveredSwarmLocation,
     options?: GetSnapshotOptions,
   ): Promise<SwarmSnapshot> {
-    const membersPath = path.join(loc.swarmDir, 'members.json');
-    const boardPath = path.join(loc.swarmDir, 'board.jsonl');
-    const planPath = path.join(loc.swarmDir, 'plan.json');
-    const anchorPath = path.join(loc.swarmDir, 'swarm.json');
+    const [membersPath, boardPath, planPath, anchorPath] = await Promise.all([
+      resolveContainedRealPath(loc.realSwarmDir, path.join(loc.realSwarmDir, 'members.json')),
+      resolveContainedRealPath(loc.realSwarmDir, path.join(loc.realSwarmDir, 'board.jsonl')),
+      resolveContainedRealPath(loc.realSwarmDir, path.join(loc.realSwarmDir, 'plan.json')),
+      resolveContainedRealPath(loc.realSwarmDir, path.join(loc.realSwarmDir, 'swarm.json')),
+    ]);
 
     const [membersCached, boardData, planCached, anchorCached, convMeta] = await Promise.all([
-      this.readCachedJsonFile<RawMembersFile>(membersPath, this.membersCache, (raw) =>
-        raw && typeof raw === 'object' ? (raw as RawMembersFile) : {},
-      ),
-      this.readBoardIncremental(boardPath),
-      this.readCachedJsonFile<SwarmPlan | null>(planPath, this.planCache, sanitizePlan),
-      this.readCachedJsonFile<RemoteSwarmAnchor | null>(anchorPath, this.anchorCache, (raw) =>
-        parseRemoteAnchor(raw, loc.id),
-      ),
+      membersPath
+        ? this.readCachedJsonFile<RawMembersFile>(membersPath, this.membersCache, (raw) =>
+            raw && typeof raw === 'object' ? (raw as RawMembersFile) : {},
+          )
+        : Promise.resolve(null),
+      boardPath
+        ? this.readBoardIncremental(boardPath)
+        : Promise.resolve({ posts: [], headSeq: 0, channels: new Set(['main']), mtimeMs: 0 }),
+      planPath
+        ? this.readCachedJsonFile<SwarmPlan | null>(planPath, this.planCache, sanitizePlan)
+        : Promise.resolve(null),
+      anchorPath
+        ? this.readCachedJsonFile<RemoteSwarmAnchor | null>(anchorPath, this.anchorCache, (raw) =>
+            parseRemoteAnchor(raw, loc.id),
+          )
+        : Promise.resolve(null),
       this.metadataCache.getConversation(loc.appDir, loc.coordinatorConversationId),
     ]);
 
@@ -1149,7 +1766,7 @@ export class SwarmStore {
       }
     }
 
-    // Read transcripts for all roster members concurrently
+    // Read transcripts for all roster members concurrently (with realpath containment)
     const memberEntries = Object.entries(rawMembersMap);
     const transcriptResults = await mapConcurrent(
       memberEntries,
@@ -1159,14 +1776,16 @@ export class SwarmStore {
         if (!isSafeConversationId(convId)) {
           return { name, analysis: this.emptyTranscriptAnalysis() };
         }
-        const tPath = path.join(
-          loc.appDir,
-          'brain',
+        const tPath = await resolveSafeConversationChildPath(
+          loc.brainDir,
           convId,
           '.system_generated',
           'logs',
           'transcript.jsonl',
         );
+        if (!tPath) {
+          return { name, analysis: this.emptyTranscriptAnalysis() };
+        }
         const analysis = await this.readTranscriptTail(tPath);
         return { name, analysis };
       },
@@ -1246,7 +1865,8 @@ export class SwarmStore {
         memberChannels.push('main');
       }
 
-      const status = this.computeMemberStatus(raw, analysis);
+      const statusDetails = this.computeMemberStatusDetails(raw, analysis);
+      const status = statusDetails.status;
       const lastPost = lastPostByAgent.get(name) ?? null;
       const unreadCount =
         status === 'killed' ? 0 : Math.max(0, boardHeadSeq - Math.max(lastReadSeq, lastPost?.seq ?? 0));
@@ -1273,6 +1893,8 @@ export class SwarmStore {
         killed,
         channels: memberChannels,
         status,
+        statusConfidence: statusDetails.statusConfidence,
+        canResumeSafely: statusDetails.canResumeSafely,
         steps: analysis.steps,
         postCount: postCountByAgent.get(name) ?? 0,
         unreadCount,
@@ -1377,7 +1999,7 @@ export class SwarmStore {
       sanitizeText(membersCached?.data.title, 200) ||
       plan?.goal.title ||
       sanitizeText(convMeta?.title, 200) ||
-      loc.id.slice(0, 8);
+      loc.coordinatorConversationId.slice(0, 8);
 
     const lastPostTimeMs =
       allPosts.length > 0 ? parseTimeMs(allPosts[allPosts.length - 1].time) : 0;
@@ -1407,22 +2029,37 @@ export class SwarmStore {
       remote: anchorCached?.data ?? null,
     };
 
-    // Filter board posts for snapshot output if requested
-    let filteredPosts = allPosts;
+    // Filter & paginate board posts (default tailMessages=200, maxBytes=180_000 UTF-8)
+    let channelFiltered = allPosts;
     if (options?.channel && options.channel.trim() && options.channel !== 'all') {
       const targetChannel = options.channel.trim().replace(/^#/, '');
-      filteredPosts = filteredPosts.filter((p) => p.channel === targetChannel);
+      channelFiltered = allPosts.filter((p) => p.channel === targetChannel);
     }
+    const totalMessages = channelFiltered.length;
+
+    let seqFiltered = channelFiltered;
     if (typeof options?.sinceSeq === 'number' && Number.isFinite(options.sinceSeq)) {
       const since = options.sinceSeq;
-      filteredPosts = filteredPosts.filter((p) => p.seq > since);
+      seqFiltered = seqFiltered.filter((p) => p.seq > since);
     }
-    if (typeof options?.tailMessages === 'number') {
-      if (options.tailMessages <= 0) {
-        filteredPosts = [];
-      } else if (filteredPosts.length > options.tailMessages) {
-        filteredPosts = filteredPosts.slice(-options.tailMessages);
+    if (typeof options?.beforeSeq === 'number' && Number.isFinite(options.beforeSeq)) {
+      const before = options.beforeSeq;
+      seqFiltered = seqFiltered.filter((p) => p.seq < before);
+    }
+
+    const effectiveTail =
+      options?.tailMessages !== undefined ? options.tailMessages : this.defaultTailMessages;
+    let selectedPosts: BoardPost[];
+    if (typeof effectiveTail === 'number' && Number.isFinite(effectiveTail)) {
+      if (effectiveTail <= 0) {
+        selectedPosts = [];
+      } else if (seqFiltered.length > effectiveTail) {
+        selectedPosts = seqFiltered.slice(-Math.floor(effectiveTail));
+      } else {
+        selectedPosts = seqFiltered;
       }
+    } else {
+      selectedPosts = seqFiltered;
     }
 
     const channels = Array.from(channelsSet).sort((a, b) => {
@@ -1431,46 +2068,175 @@ export class SwarmStore {
       return a.localeCompare(b);
     });
 
-    return {
+    const effectiveMaxBytes =
+      options?.maxBytes !== undefined ? options.maxBytes : this.defaultMaxSnapshotBytes;
+
+    const snapshot: SwarmSnapshot = {
       summary,
       members,
       memberOrder,
       hierarchyRoots,
       boardHeadSeq,
-      posts: filteredPosts,
+      posts: [],
       totalPosts: allPosts.length,
+      totalMessages,
+      hasOlderMessages: false,
       channels,
       mentionEdges,
       plan,
-      narrator,
+      narrator: { ...narrator },
       systemAttention,
       scannedAt: new Date(this.now()).toISOString(),
     };
+
+    const computeHasOlder = (posts: readonly BoardPost[]): boolean => {
+      if (posts.length > 0) {
+        const oldestSeq = posts[0].seq;
+        return channelFiltered.some((p) => p.seq < oldestSeq);
+      }
+      if (typeof options?.beforeSeq === 'number' && Number.isFinite(options.beforeSeq)) {
+        return channelFiltered.some((p) => p.seq < options.beforeSeq!);
+      }
+      if (typeof options?.sinceSeq === 'number' && Number.isFinite(options.sinceSeq)) {
+        return channelFiltered.some((p) => p.seq <= options.sinceSeq!);
+      }
+      return channelFiltered.length > 0;
+    };
+
+    if (
+      typeof effectiveMaxBytes === 'number' &&
+      Number.isFinite(effectiveMaxBytes) &&
+      effectiveMaxBytes > 0
+    ) {
+      // Measure baseline snapshot without posts (assume `hasOlderMessages: true` for conservative byte reserve)
+      snapshot.hasOlderMessages = true;
+      let baseBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+
+      // If narrator HTML alone pushes snapshot over maxBytes, drop HTML before dropping all posts
+      if (baseBytes > effectiveMaxBytes && snapshot.narrator.html !== null) {
+        snapshot.narrator = {
+          ...snapshot.narrator,
+          html: null,
+          htmlTruncated: true,
+        };
+        baseBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+      }
+
+      const remainingForPosts = effectiveMaxBytes - baseBytes;
+      const keptReversed: BoardPost[] = [];
+      let usedBytes = 0;
+
+      if (remainingForPosts > 0 && selectedPosts.length > 0) {
+        for (let i = selectedPosts.length - 1; i >= 0; i -= 1) {
+          const post = selectedPosts[i];
+          const sepBytes = keptReversed.length > 0 ? 1 : 0;
+          const postBytes = Buffer.byteLength(JSON.stringify(post), 'utf8') + sepBytes;
+          if (usedBytes + postBytes <= remainingForPosts) {
+            keptReversed.push(post);
+            usedBytes += postBytes;
+          } else {
+            // If even the single newest post overflows the budget, trim its text on code-point boundaries
+            if (keptReversed.length === 0 && remainingForPosts >= 256) {
+              const shellPost: BoardPost = { ...post, text: '' };
+              const shellBytes = Buffer.byteLength(JSON.stringify(shellPost), 'utf8');
+              const textBudget = remainingForPosts - shellBytes - 16;
+              if (textBudget > 32) {
+                let lo = 0;
+                let hi = post.text.length;
+                let bestText = '';
+                while (lo <= hi) {
+                  const mid = (lo + hi) >> 1;
+                  const candidate = mid === 0 ? '' : truncateCodePointSafe(post.text, mid);
+                  const candidateBytes = Buffer.byteLength(
+                    JSON.stringify({ ...post, text: candidate }),
+                    'utf8',
+                  );
+                  if (candidateBytes <= remainingForPosts) {
+                    bestText = candidate;
+                    lo = mid + 1;
+                  } else {
+                    hi = mid - 1;
+                  }
+                }
+                if (bestText) {
+                  keptReversed.push({ ...post, text: bestText });
+                }
+              }
+            }
+            break;
+          }
+        }
+      }
+
+      keptReversed.reverse();
+      snapshot.posts = keptReversed;
+      snapshot.hasOlderMessages = computeHasOlder(snapshot.posts);
+
+      // Final exact byte verification
+      while (
+        snapshot.posts.length > 0 &&
+        Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > effectiveMaxBytes
+      ) {
+        snapshot.posts.shift();
+        snapshot.hasOlderMessages = computeHasOlder(snapshot.posts);
+      }
+    } else {
+      snapshot.posts = selectedPosts;
+      snapshot.hasOlderMessages = computeHasOlder(snapshot.posts);
+    }
+
+    return snapshot;
   }
 
-  private computeMemberStatus(
+  private computeMemberStatusDetails(
     raw: RawMemberEntry,
     analysis: TranscriptAnalysis,
-  ): MemberStatus {
-    const phaseUpper = typeof raw.phase === 'string' ? raw.phase.toUpperCase() : '';
+  ): MemberStatusDetails {
+    const phaseRaw = typeof raw.phase === 'string' && raw.phase.trim() ? raw.phase.trim() : 'RUNNING';
+    const phaseUpper = phaseRaw.toUpperCase();
     const desiredUpper =
-      typeof raw.desired_state === 'string' ? raw.desired_state.toUpperCase() : '';
+      typeof raw.desired_state === 'string' ? raw.desired_state.trim().toUpperCase() : '';
+    const wakeLower = typeof raw.wake_mode === 'string' ? raw.wake_mode.trim().toLowerCase() : '';
 
     if (raw.killed || phaseUpper === 'KILLED') {
-      return 'killed';
-    }
-    if (phaseUpper === 'STOPPED' || desiredUpper === 'STOPPED') {
-      return 'stopped';
-    }
-    if (analysis.exists && analysis.statusFromTranscript) {
-      return analysis.statusFromTranscript;
+      return { status: 'killed', statusConfidence: 'confirmed', canResumeSafely: false };
     }
 
-    const wakeLower = typeof raw.wake_mode === 'string' ? raw.wake_mode.toLowerCase() : '';
-    if (wakeLower === 'mentions' || wakeLower === 'all' || wakeLower === 'waiting') {
-      return 'waiting';
+    // LS-confirmed STOPPED phase (separate from requested `desired_state === 'STOPPED'`)
+    if (phaseUpper === 'STOPPED') {
+      if (desiredUpper === 'RUNNING') {
+        return { status: 'stopped', statusConfidence: 'inferred', canResumeSafely: false };
+      }
+      return { status: 'stopped', statusConfidence: 'confirmed', canResumeSafely: true };
     }
-    return 'working';
+
+    // NEVER let requested `desired_state === 'STOPPED'` override live `phase === 'RUNNING'`!
+    if (phaseUpper === 'RUNNING' && desiredUpper === 'STOPPED') {
+      const confidence: StatusConfidence =
+        analysis.exists && analysis.conclusive && analysis.statusFromTranscript === 'working'
+          ? 'confirmed'
+          : 'inferred';
+      return { status: 'working', statusConfidence: confidence, canResumeSafely: false };
+    }
+
+    // Conclusive transcript analysis (exists, no unparseable/oversized final line, definite state)
+    if (analysis.exists && analysis.conclusive && analysis.statusFromTranscript) {
+      const status = analysis.statusFromTranscript;
+      const canResumeSafely =
+        phaseUpper !== 'RUNNING' && status === 'waiting' && desiredUpper !== 'RUNNING';
+      return { status, statusConfidence: 'confirmed', canResumeSafely };
+    }
+
+    // Missing, unreadable, oversized, or inconclusive transcript -> statusConfidence: 'unknown', NEVER safe to resume!
+    if (analysis.unparseableTail) {
+      return { status: 'working', statusConfidence: 'unknown', canResumeSafely: false };
+    }
+
+    if (wakeLower === 'mentions' || wakeLower === 'all' || wakeLower === 'waiting') {
+      return { status: 'waiting', statusConfidence: 'unknown', canResumeSafely: false };
+    }
+
+    return { status: 'working', statusConfidence: 'unknown', canResumeSafely: false };
   }
 
   private wireMemberHierarchy(membersByName: Map<string, SwarmMember>): string[] {
@@ -1685,31 +2451,25 @@ export class SwarmStore {
   private async readBoardIncremental(
     boardPath: string,
   ): Promise<{ posts: BoardPost[]; headSeq: number; channels: Set<string>; mtimeMs: number }> {
-    let stat: Awaited<ReturnType<typeof fs.stat>>;
-    try {
-      stat = await fs.stat(boardPath);
-    } catch {
-      this.boardCache.delete(boardPath);
-      return { posts: [], headSeq: 0, channels: new Set(['main']), mtimeMs: 0 };
-    }
+    return this.withFileLock(boardPath, async () => {
+      const gen = this.cacheGeneration;
+      let stat: Awaited<ReturnType<typeof fs.stat>>;
+      try {
+        stat = await fs.stat(boardPath);
+      } catch {
+        this.boardCache.delete(boardPath);
+        return { posts: [], headSeq: 0, channels: new Set(['main']), mtimeMs: 0 };
+      }
 
-    let entry = this.boardCache.get(boardPath);
+      let entry = this.boardCache.get(boardPath);
 
-    // Exact cache hit: unchanged mtime, size, and inode
-    const sameInode = !entry || stat.ino === 0 || entry.ino === 0 || entry.ino === stat.ino;
-    if (entry && sameInode && entry.mtimeMs === stat.mtimeMs && entry.size === stat.size) {
-      return this.materializeBoardResult(entry);
-    }
+      // Exact cache hit: unchanged mtime, size, and inode
+      const sameInode = !entry || stat.ino === 0 || entry.ino === 0 || entry.ino === stat.ino;
+      if (entry && sameInode && entry.mtimeMs === stat.mtimeMs && entry.size === stat.size) {
+        return this.materializeBoardResult(entry);
+      }
 
-    // Detect inode replacement, truncation/shrink (including pending trailing line),
-    // or in-place rewrite to the same size with a newer mtime -> reset to byte 0
-    if (
-      !entry ||
-      !sameInode ||
-      stat.size < entry.size ||
-      (stat.size === entry.size && stat.mtimeMs !== entry.mtimeMs)
-    ) {
-      entry = {
+      const freshEntry = (): BoardCacheEntry => ({
         offset: 0,
         tailFingerprint: Buffer.alloc(0),
         mtimeMs: 0,
@@ -1719,81 +2479,126 @@ export class SwarmStore {
         pendingTrailingPost: null,
         channels: new Set(['main']),
         lastSeq: 0,
-      };
-      this.boardCache.set(boardPath, entry);
-    }
+      });
 
-    const bytesToRead = stat.size - entry.offset;
-    if (bytesToRead <= 0) {
-      entry.mtimeMs = stat.mtimeMs;
-      entry.size = stat.size;
-      entry.ino = stat.ino;
-      return this.materializeBoardResult(entry);
-    }
-
-    let needsFullReload = false;
-    if (entry.offset > 0 && entry.tailFingerprint.length > 0) {
-      const fpLen = Math.min(entry.tailFingerprint.length, entry.offset);
-      const readStart = entry.offset - fpLen;
-      const combined = await this.readByteRange(boardPath, readStart, stat.size - readStart);
-      const expectedFp = entry.tailFingerprint.subarray(entry.tailFingerprint.length - fpLen);
-      const prefixMatches =
-        combined.length >= fpLen && combined.subarray(0, fpLen).equals(expectedFp);
-      if (!prefixMatches) {
-        needsFullReload = true;
-      } else {
-        needsFullReload = this.ingestBoardBuffer(entry, combined.subarray(fpLen));
+      // Detect inode replacement, truncation/shrink (including pending trailing line),
+      // or in-place rewrite to the same size with a newer mtime -> reset to byte 0
+      let isFullRead = false;
+      if (
+        !entry ||
+        !sameInode ||
+        stat.size < entry.size ||
+        (stat.size === entry.size && stat.mtimeMs !== entry.mtimeMs)
+      ) {
+        entry = freshEntry();
+        isFullRead = true;
       }
-    } else {
-      const chunk = await this.readByteRange(boardPath, entry.offset, bytesToRead);
-      needsFullReload = this.ingestBoardBuffer(entry, chunk);
-    }
 
-    if (needsFullReload) {
-      // File was rewritten in-place with larger size -> full re-read from byte 0
-      entry.offset = 0;
-      entry.tailFingerprint = Buffer.alloc(0);
-      entry.posts = [];
-      entry.pendingTrailingPost = null;
-      entry.channels = new Set(['main']);
-      entry.lastSeq = 0;
-      const fullBuf = await this.readByteRange(boardPath, 0, stat.size);
-      this.ingestBoardBuffer(entry, fullBuf);
-    }
+      const bytesToRead = stat.size - entry.offset;
+      if (bytesToRead <= 0) {
+        entry.mtimeMs = stat.mtimeMs;
+        entry.size = stat.size;
+        entry.ino = stat.ino;
+        if (gen === this.cacheGeneration) {
+          this.boardCache.set(boardPath, entry);
+        }
+        return this.materializeBoardResult(entry);
+      }
 
-    entry.mtimeMs = stat.mtimeMs;
-    entry.size = stat.size;
-    entry.ino = stat.ino;
-    return this.materializeBoardResult(entry);
+      let needsFullReload = false;
+      let observedEndSize = entry.offset;
+      if (!isFullRead && entry.offset > 0 && entry.tailFingerprint.length > 0) {
+        const fpLen = Math.min(entry.tailFingerprint.length, entry.offset);
+        const readStart = entry.offset - fpLen;
+        const expectedLen = stat.size - readStart;
+        const combined = await this.readByteRange(boardPath, readStart, expectedLen);
+        const expectedFp = entry.tailFingerprint.subarray(entry.tailFingerprint.length - fpLen);
+        const prefixMatches =
+          combined.length >= fpLen && combined.subarray(0, fpLen).equals(expectedFp);
+        if (!prefixMatches) {
+          needsFullReload = true;
+        } else {
+          const appended = combined.subarray(fpLen);
+          observedEndSize = entry.offset + appended.length;
+          needsFullReload = this.ingestBoardBuffer(entry, appended, false);
+        }
+      } else {
+        const chunk = await this.readByteRange(boardPath, entry.offset, bytesToRead);
+        observedEndSize = entry.offset + chunk.length;
+        needsFullReload = this.ingestBoardBuffer(entry, chunk, isFullRead || entry.offset === 0);
+      }
+
+      if (needsFullReload) {
+        // File was rewritten or had a seq regression during incremental append -> full re-read from byte 0
+        entry = freshEntry();
+        const fullBuf = await this.readByteRange(boardPath, 0, stat.size);
+        observedEndSize = fullBuf.length;
+        this.ingestBoardBuffer(entry, fullBuf, true);
+      }
+
+      // Commit only actually observed bytes (if file shrank concurrently during read, invalidate mtime so next poll re-stats)
+      if (observedEndSize < stat.size) {
+        entry.mtimeMs = 0;
+        entry.size = observedEndSize;
+      } else {
+        entry.mtimeMs = stat.mtimeMs;
+        entry.size = observedEndSize;
+      }
+      entry.ino = stat.ino;
+      if (gen === this.cacheGeneration) {
+        this.boardCache.set(boardPath, entry);
+      }
+      return this.materializeBoardResult(entry);
+    });
   }
 
-  private ingestBoardBuffer(entry: BoardCacheEntry, chunk: Buffer): boolean {
+  private upsertBoardPost(entry: BoardCacheEntry, post: BoardPost): void {
+    // Fast-path check for adjacent duplicate seq (e.g. 1, 1, 2)
+    let dupIdx = -1;
+    for (let i = entry.posts.length - 1; i >= 0; i -= 1) {
+      if (entry.posts[i].seq === post.seq) {
+        dupIdx = i;
+        break;
+      }
+    }
+    if (dupIdx >= 0) {
+      entry.posts[dupIdx] = post;
+    } else {
+      entry.posts.push(post);
+    }
+    if (post.seq > entry.lastSeq) {
+      entry.lastSeq = post.seq;
+    }
+    entry.channels.add(post.channel);
+    for (const ch of post.mentionedChannels) entry.channels.add(ch);
+  }
+
+  private ingestBoardBuffer(entry: BoardCacheEntry, chunk: Buffer, isFullRead: boolean): boolean {
     let pos = 0;
     let newlineIdx = chunk.indexOf(0x0a, pos);
 
     while (newlineIdx !== -1) {
       const lineStr = chunk.subarray(pos, newlineIdx).toString('utf8').trim();
-      entry.offset += newlineIdx - pos + 1;
-      pos = newlineIdx + 1;
+      const lineBytes = newlineIdx - pos + 1;
 
       if (lineStr) {
         try {
           const parsed = JSON.parse(lineStr) as unknown;
           const post = parseBoardPostRecord(parsed);
           if (post) {
-            if (post.seq <= entry.lastSeq && entry.posts.length > 0) {
-              return true; // signal seq regression / rewrite
+            if (!isFullRead && post.seq < entry.lastSeq && entry.posts.length > 0) {
+              // True seq regression on incremental append: trigger full reload before advancing offset
+              return true;
             }
-            entry.posts.push(post);
-            entry.lastSeq = Math.max(entry.lastSeq, post.seq);
-            entry.channels.add(post.channel);
-            for (const ch of post.mentionedChannels) entry.channels.add(ch);
+            this.upsertBoardPost(entry, post);
           }
         } catch {
           // Skip malformed complete line safely
         }
       }
 
+      entry.offset += lineBytes;
+      pos = newlineIdx + 1;
       newlineIdx = chunk.indexOf(0x0a, pos);
     }
 
@@ -1820,7 +2625,7 @@ export class SwarmStore {
           const parsed = JSON.parse(trailingStr) as unknown;
           const post = parseBoardPostRecord(parsed);
           if (post) {
-            if (post.seq <= entry.lastSeq && entry.posts.length > 0) {
+            if (!isFullRead && post.seq < entry.lastSeq && entry.posts.length > 0) {
               return true;
             }
             entry.pendingTrailingPost = post;
@@ -1840,20 +2645,29 @@ export class SwarmStore {
     channels: Set<string>;
     mtimeMs: number;
   } {
-    if (!entry.pendingTrailingPost) {
-      return {
-        posts: entry.posts,
-        headSeq: entry.lastSeq,
-        channels: entry.channels,
-        mtimeMs: entry.mtimeMs,
-      };
+    const posts = [...entry.posts];
+    const channels = new Set(entry.channels);
+    let headSeq = entry.lastSeq;
+
+    if (entry.pendingTrailingPost) {
+      const pending = entry.pendingTrailingPost;
+      let dupIdx = -1;
+      for (let i = posts.length - 1; i >= 0; i -= 1) {
+        if (posts[i].seq === pending.seq) {
+          dupIdx = i;
+          break;
+        }
+      }
+      if (dupIdx >= 0) {
+        posts[dupIdx] = pending;
+      } else {
+        posts.push(pending);
+      }
+      channels.add(pending.channel);
+      for (const ch of pending.mentionedChannels) channels.add(ch);
+      headSeq = Math.max(headSeq, pending.seq);
     }
 
-    const posts = [...entry.posts, entry.pendingTrailingPost];
-    const channels = new Set(entry.channels);
-    channels.add(entry.pendingTrailingPost.channel);
-    for (const ch of entry.pendingTrailingPost.mentionedChannels) channels.add(ch);
-    const headSeq = Math.max(entry.lastSeq, entry.pendingTrailingPost.seq);
     return {
       posts,
       headSeq,
@@ -1863,64 +2677,113 @@ export class SwarmStore {
   }
 
   private async readTranscriptTail(transcriptPath: string): Promise<TranscriptAnalysis> {
-    let stat: Awaited<ReturnType<typeof fs.stat>>;
-    try {
-      stat = await fs.stat(transcriptPath);
-    } catch {
-      this.transcriptCache.delete(transcriptPath);
-      return this.emptyTranscriptAnalysis();
-    }
-
-    const cached = this.transcriptCache.get(transcriptPath);
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-      return cached.analysis;
-    }
-
-    const readLen = Math.min(stat.size, this.transcriptTailBytes);
-    const startOffset = stat.size - readLen;
-    let buf: Buffer;
-    try {
-      buf = await this.readByteRange(transcriptPath, startOffset, readLen);
-    } catch {
-      return cached?.analysis ?? this.emptyTranscriptAnalysis();
-    }
-
-    // If reading mid-file, skip the first partial line
-    let sliceStart = 0;
-    if (startOffset > 0) {
-      const firstNl = buf.indexOf(0x0a);
-      if (firstNl === -1) {
-        // Single giant line > 64KB; attempt parsing whole buffer anyway
-        sliceStart = 0;
-      } else {
-        sliceStart = firstNl + 1;
-      }
-    }
-
-    const text = buf.subarray(sliceStart).toString('utf8');
-    const lines = text.split(/\r?\n/);
-    const records: RawTranscriptLine[] = [];
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
+    return this.withFileLock(transcriptPath, async () => {
+      const gen = this.cacheGeneration;
+      let stat: Awaited<ReturnType<typeof fs.stat>>;
       try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          records.push(parsed as RawTranscriptLine);
+        stat = await fs.stat(transcriptPath);
+      } catch {
+        this.transcriptCache.delete(transcriptPath);
+        return this.emptyTranscriptAnalysis();
+      }
+
+      const cached = this.transcriptCache.get(transcriptPath);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        return cached.analysis;
+      }
+
+      if (stat.size === 0) {
+        const emptyExisting = analyzeTranscriptLines([], stat.mtimeMs, 0, {
+          fromWindowStart: false,
+          unparseableTail: false,
+        });
+        if (gen === this.cacheGeneration) {
+          this.transcriptCache.set(transcriptPath, {
+            mtimeMs: stat.mtimeMs,
+            size: stat.size,
+            analysis: emptyExisting,
+          });
+        }
+        return emptyExisting;
+      }
+
+      const readLen = Math.min(stat.size, this.transcriptTailBytes);
+      const startOffset = stat.size - readLen;
+      let buf: Buffer;
+      let prevByte = -1;
+      try {
+        if (startOffset > 0) {
+          // Read 1 preceding byte so an exact LF-aligned window never drops a valid first record!
+          const rawBuf = await this.readByteRange(transcriptPath, startOffset - 1, readLen + 1);
+          if (rawBuf.length === 0) {
+            return cached?.analysis ?? this.emptyTranscriptAnalysis();
+          }
+          prevByte = rawBuf[0];
+          buf = rawBuf.subarray(1);
+        } else {
+          buf = await this.readByteRange(transcriptPath, 0, readLen);
         }
       } catch {
-        // Ignore truncated first/last JSONL line safely
+        return cached?.analysis ?? this.emptyTranscriptAnalysis();
       }
-    }
 
-    const analysis = analyzeTranscriptLines(records, stat.mtimeMs, stat.size);
-    this.transcriptCache.set(transcriptPath, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      analysis,
+      // Drop the first line ONLY if startOffset > 0 AND the byte right before startOffset was NOT LF (0x0A)
+      let sliceStart = 0;
+      let unparseableTail = false;
+      if (startOffset > 0 && prevByte !== 0x0a) {
+        const firstNl = buf.indexOf(0x0a);
+        if (firstNl === -1) {
+          // Entire EOF window lies inside a single giant line > transcriptTailBytes -> unreadable terminal record!
+          sliceStart = buf.length;
+          unparseableTail = true;
+        } else {
+          sliceStart = firstNl + 1;
+        }
+      }
+
+      const text = buf.subarray(sliceStart).toString('utf8');
+      const lines = text.split(/\r?\n/);
+
+      // Identify the last non-empty line so an oversized/truncated/corrupt final record is never silently ignored
+      let lastNonEmptyIdx = -1;
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        if (lines[i].trim().length > 0) {
+          lastNonEmptyIdx = i;
+          break;
+        }
+      }
+
+      const records: RawTranscriptLine[] = [];
+      for (let i = 0; i <= lastNonEmptyIdx; i += 1) {
+        const trimmed = lines[i].trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            records.push(parsed as RawTranscriptLine);
+          } else if (i === lastNonEmptyIdx) {
+            unparseableTail = true;
+          }
+        } catch {
+          if (i === lastNonEmptyIdx) {
+            unparseableTail = true;
+          }
+        }
+      }
+
+      const analysis = analyzeTranscriptLines(records, stat.mtimeMs, stat.size, {
+        fromWindowStart: startOffset > 0,
+        unparseableTail,
+      });
+      if (gen === this.cacheGeneration) {
+        this.transcriptCache.set(transcriptPath, {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          analysis,
+        });
+      }
+      return analysis;
     });
-    return analysis;
   }
 
   private async readNarratorData(
@@ -1929,11 +2792,33 @@ export class SwarmStore {
     rosterNames: ReadonlySet<string>,
     headSeq: number,
   ): Promise<NarratorData> {
-    const candidateDirs: string[] = [loc.swarmDir];
+    interface NarratorCandidate {
+      dir: string;
+      resolveFile: (filename: string) => Promise<string | null>;
+    }
+
+    const candidates: NarratorCandidate[] = [
+      {
+        dir: loc.realSwarmDir,
+        resolveFile: (filename) =>
+          resolveContainedRealPath(loc.realSwarmDir, path.join(loc.realSwarmDir, filename)),
+      },
+    ];
+
     if (narratorMember && isSafeConversationId(narratorMember.conversationId)) {
-      candidateDirs.push(
-        path.join(loc.appDir, 'brain', narratorMember.conversationId, 'swarm_view'),
+      const fallbackDir = await resolveSafeConversationChildPath(
+        loc.brainDir,
+        narratorMember.conversationId,
+        'swarm_view',
       );
+      if (fallbackDir) {
+        const convId = narratorMember.conversationId;
+        candidates.push({
+          dir: fallbackDir,
+          resolveFile: (filename) =>
+            resolveSafeConversationChildPath(loc.brainDir, convId, 'swarm_view', filename),
+        });
+      }
     }
 
     let sourceDir: string | null = null;
@@ -1942,13 +2827,13 @@ export class SwarmStore {
     let htmlTruncated = false;
     let parseError: string | null = null;
 
-    for (const dir of candidateDirs) {
+    for (const candidate of candidates) {
       if (view === null && parseError === null) {
-        const jsonPath = path.join(dir, 'view.json');
-        if (await this.fileExists(jsonPath)) {
+        const jsonPath = await candidate.resolveFile('view.json');
+        if (jsonPath && (await this.fileExists(jsonPath))) {
           const jsonEntry = await this.readCappedJsonFile(jsonPath, this.viewJsonCache);
           if (jsonEntry) {
-            sourceDir ??= dir;
+            sourceDir ??= candidate.dir;
             parseError = jsonEntry.parseError;
             view = sanitizeNarratorViewData(jsonEntry.data, rosterNames, headSeq);
           }
@@ -1956,11 +2841,11 @@ export class SwarmStore {
       }
 
       if (html === null) {
-        const htmlPath = path.join(dir, 'view.html');
-        if (await this.fileExists(htmlPath)) {
+        const htmlPath = await candidate.resolveFile('view.html');
+        if (htmlPath && (await this.fileExists(htmlPath))) {
           const htmlEntry = await this.readCappedHtmlFile(htmlPath);
           if (htmlEntry) {
-            sourceDir ??= dir;
+            sourceDir ??= candidate.dir;
             html = htmlEntry.html;
             htmlTruncated = htmlEntry.truncated;
           }
@@ -1986,78 +2871,88 @@ export class SwarmStore {
     filePath: string,
     cache: Map<string, CachedJson<unknown>>,
   ): Promise<CachedJson<unknown> | null> {
-    let stat: Awaited<ReturnType<typeof fs.stat>>;
-    try {
-      stat = await fs.stat(filePath);
-    } catch {
-      cache.delete(filePath);
-      return null;
-    }
-
-    const existing = cache.get(filePath);
-    if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
-      return existing;
-    }
-
-    if (stat.size > this.maxViewBytes) {
-      const errMsg = `File exceeds ${this.maxViewBytes} byte cap`;
-      if (existing) {
-        return { ...existing, parseError: errMsg };
+    return this.withFileLock(filePath, async () => {
+      const gen = this.cacheGeneration;
+      let stat: Awaited<ReturnType<typeof fs.stat>>;
+      try {
+        stat = await fs.stat(filePath);
+      } catch {
+        cache.delete(filePath);
+        return null;
       }
-      return { mtimeMs: stat.mtimeMs, size: stat.size, data: null, parseError: errMsg };
-    }
 
-    try {
-      const content = await fs.readFile(filePath, 'utf8');
-      const parsed = JSON.parse(content) as unknown;
-      const entry: CachedJson<unknown> = {
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        data: parsed,
-        parseError: null,
-      };
-      cache.set(filePath, entry);
-      return entry;
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Invalid JSON';
-      if (existing) {
-        // Keep last good parse on mid-write JSON error
-        return { ...existing, parseError: errMsg };
+      const existing = cache.get(filePath);
+      if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
+        return existing;
       }
-      return { mtimeMs: stat.mtimeMs, size: stat.size, data: null, parseError: errMsg };
-    }
+
+      if (stat.size > this.maxViewBytes) {
+        const errMsg = `File exceeds ${this.maxViewBytes} byte cap`;
+        if (existing) {
+          return { ...existing, parseError: errMsg };
+        }
+        return { mtimeMs: stat.mtimeMs, size: stat.size, data: null, parseError: errMsg };
+      }
+
+      try {
+        const content = await fs.readFile(filePath, 'utf8');
+        const parsed = JSON.parse(content) as unknown;
+        const entry: CachedJson<unknown> = {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          data: parsed,
+          parseError: null,
+        };
+        if (gen === this.cacheGeneration) {
+          cache.set(filePath, entry);
+        }
+        return entry;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Invalid JSON';
+        if (existing) {
+          // Keep last good parse on mid-write JSON error
+          return { ...existing, parseError: errMsg };
+        }
+        return { mtimeMs: stat.mtimeMs, size: stat.size, data: null, parseError: errMsg };
+      }
+    });
   }
 
   private async readCappedHtmlFile(filePath: string): Promise<CachedHtml | null> {
-    let stat: Awaited<ReturnType<typeof fs.stat>>;
-    try {
-      stat = await fs.stat(filePath);
-    } catch {
-      this.viewHtmlCache.delete(filePath);
-      return null;
-    }
+    return this.withFileLock(filePath, async () => {
+      const gen = this.cacheGeneration;
+      let stat: Awaited<ReturnType<typeof fs.stat>>;
+      try {
+        stat = await fs.stat(filePath);
+      } catch {
+        this.viewHtmlCache.delete(filePath);
+        return null;
+      }
 
-    const existing = this.viewHtmlCache.get(filePath);
-    if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
-      return existing;
-    }
+      const existing = this.viewHtmlCache.get(filePath);
+      if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
+        return existing;
+      }
 
-    const truncated = stat.size > this.maxViewBytes;
-    const toRead = Math.min(stat.size, this.maxViewBytes);
-    try {
-      const buf = await this.readByteRange(filePath, 0, toRead);
-      const html = buf.toString('utf8');
-      const entry: CachedHtml = {
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        html,
-        truncated,
-      };
-      this.viewHtmlCache.set(filePath, entry);
-      return entry;
-    } catch {
-      return existing ?? null;
-    }
+      const truncated = stat.size > this.maxViewBytes;
+      const toRead = Math.min(stat.size, this.maxViewBytes);
+      try {
+        const buf = await this.readByteRange(filePath, 0, toRead);
+        const html = buf.toString('utf8');
+        const entry: CachedHtml = {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          html,
+          truncated,
+        };
+        if (gen === this.cacheGeneration) {
+          this.viewHtmlCache.set(filePath, entry);
+        }
+        return entry;
+      } catch {
+        return existing ?? null;
+      }
+    });
   }
 
   private async readCachedJsonFile<T>(
@@ -2065,37 +2960,42 @@ export class SwarmStore {
     cache: Map<string, CachedJson<T>>,
     parser: (raw: unknown) => T,
   ): Promise<CachedJson<T> | null> {
-    let stat: Awaited<ReturnType<typeof fs.stat>>;
-    try {
-      stat = await fs.stat(filePath);
-    } catch {
-      cache.delete(filePath);
-      return null;
-    }
-
-    const existing = cache.get(filePath);
-    if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
-      return existing;
-    }
-
-    try {
-      const content = await fs.readFile(filePath, 'utf8');
-      const parsed = JSON.parse(content) as unknown;
-      const entry: CachedJson<T> = {
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        data: parser(parsed),
-        parseError: null,
-      };
-      cache.set(filePath, entry);
-      return entry;
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Invalid JSON';
-      if (existing) {
-        return { ...existing, parseError: errMsg };
+    return this.withFileLock(filePath, async () => {
+      const gen = this.cacheGeneration;
+      let stat: Awaited<ReturnType<typeof fs.stat>>;
+      try {
+        stat = await fs.stat(filePath);
+      } catch {
+        cache.delete(filePath);
+        return null;
       }
-      return null;
-    }
+
+      const existing = cache.get(filePath);
+      if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
+        return existing;
+      }
+
+      try {
+        const content = await fs.readFile(filePath, 'utf8');
+        const parsed = JSON.parse(content) as unknown;
+        const entry: CachedJson<T> = {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          data: parser(parsed),
+          parseError: null,
+        };
+        if (gen === this.cacheGeneration) {
+          cache.set(filePath, entry);
+        }
+        return entry;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Invalid JSON';
+        if (existing) {
+          return { ...existing, parseError: errMsg };
+        }
+        return null;
+      }
+    });
   }
 
   private async readByteRange(filePath: string, offset: number, length: number): Promise<Buffer> {
@@ -2113,6 +3013,12 @@ export class SwarmStore {
     } finally {
       await fh.close();
     }
+  }
+
+  private async containedFileExists(realRootDir: string, filename: string): Promise<boolean> {
+    const resolved = await resolveContainedRealPath(realRootDir, path.join(realRootDir, filename));
+    if (!resolved) return false;
+    return this.fileExists(resolved);
   }
 
   private async fileExists(filePath: string): Promise<boolean> {
@@ -2140,6 +3046,8 @@ export class SwarmStore {
       size: 0,
       steps: 0,
       statusFromTranscript: null,
+      conclusive: false,
+      unparseableTail: false,
       activity: null,
       lastStepAt: null,
       lastModel: null,

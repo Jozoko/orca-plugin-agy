@@ -12,6 +12,7 @@ export const FAST_WORKER_MODEL = 'gemini-4-carbon-high' as const;
 export const DEFAULT_CODEX_REVIEW_MODEL = 'gpt-6.2-astra' as const;
 export const DEFAULT_CODEX_REVIEW_EFFORT = 'xhigh' as const;
 export const AGY_FAST_RELATIVE_PATH = '.gemini/config/plugins/agy-fast/dist/mcp-server.mjs' as const;
+export const MAX_CODEX_SHELL_COMMAND_CHARS = 3900 as const;
 
 export interface SwarmPresetRoleTemplate {
   name: string;
@@ -88,7 +89,7 @@ export interface CodexReviewDispatchOptions {
   environment?: string;
   worktree?: string;
   locale?: SupportedLocale;
-  shell?: 'posix' | 'powershell';
+  shell?: 'posix' | 'powershell' | 'auto';
 }
 
 export interface CodexReviewDispatch {
@@ -386,9 +387,40 @@ export function resolvePresetId(idOrCommand: string): PresetId | null {
   return PRESET_ALIASES[idOrCommand.trim()] ?? null;
 }
 
+function truncateCodePointSafe(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return '';
+  if (text.length <= maxUnits) return text;
+  if (maxUnits === 1) return '…';
+  let cut = maxUnits - 1;
+  const lastCode = text.charCodeAt(cut - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 1) {
+    cut -= 1;
+  }
+  return `${text.slice(0, cut).trimEnd()}…`;
+}
+
+function sanitizeCliToken(raw: string | undefined, fallback: string, maxLen: number): string {
+  const cleaned = (raw ?? '')
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const value = cleaned || fallback;
+  return truncateCodePointSafe(value, maxLen);
+}
+
+function sanitizeMultilineSpec(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 /**
  * Escapes a single CLI argument safely so shell metacharacters, quotes, spaces,
- * `$()`, and backticks cannot trigger injection or word splitting.
+ * `$()`, typographic PowerShell quotes, and backticks cannot trigger injection
+ * or word splitting.
  */
 export function shellQuoteArg(value: string, shell: 'posix' | 'powershell' = 'posix'): string {
   const sanitized = value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ' ').replace(/[\r\n]+/g, ' ');
@@ -396,57 +428,97 @@ export function shellQuoteArg(value: string, shell: 'posix' | 'powershell' = 'po
     return sanitized;
   }
   if (shell === 'powershell') {
-    return `'${sanitized.replace(/'/g, "''")}'`;
+    // PowerShell recognizes ASCII apostrophe AND Unicode single-quote delimiters.
+    return `'${sanitized.replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'`;
   }
   return `'${sanitized.replace(/'/g, "'\\''")}'`;
 }
 
 /**
- * Builds an external Orca Codex review worker launch specification and safe CLI command:
- * `orca orchestration worker-start --environment local --worktree current --agent codex --model <model> --effort <effort> --spec <quotedSpec>`
+ * Builds a shell-agnostic `node -e "<ASCII base64 bootstrap>"` command that runs
+ * `child_process.spawnSync('orca', args, { stdio: 'inherit' })` without shell
+ * interpolation. Works identically in `cmd.exe`, PowerShell, Git Bash, and zsh
+ * with arbitrary spaces, quotes, Unicode, and multiline arguments.
+ */
+export function buildCrossShellOrcaCommand(args: readonly string[]): string {
+  const payload = Buffer.from(JSON.stringify({ args: [...args] }), 'utf8').toString('base64');
+  return `node -e "(function(r){if(r.error){console.error(r.error.message);process.exit(1)}process.exit(r.status??1)})(require('child_process').spawnSync('orca',JSON.parse(Buffer.from('${payload}','base64').toString('utf8')).args,{stdio:'inherit'}))"`;
+}
+
+/**
+ * Builds an external Orca Codex review worker launch specification and a
+ * cross-shell-safe `node -e` command bounded well under Orca's 4096-char limit.
  */
 export function buildCodexReviewDispatch(options?: CodexReviewDispatchOptions): CodexReviewDispatch {
-  const model = options?.model?.trim() || DEFAULT_CODEX_REVIEW_MODEL;
-  const effort = options?.effort?.trim() || DEFAULT_CODEX_REVIEW_EFFORT;
-  const environment = options?.environment?.trim() || 'local';
-  const worktree = options?.worktree?.trim() || 'current';
+  const model = sanitizeCliToken(options?.model, DEFAULT_CODEX_REVIEW_MODEL, 128);
+  const effort = sanitizeCliToken(options?.effort, DEFAULT_CODEX_REVIEW_EFFORT, 32);
+  const environment = sanitizeCliToken(options?.environment, 'local', 64);
+  const worktree = sanitizeCliToken(options?.worktree, 'current', 256);
   const locale: SupportedLocale = options?.locale === 'ru' ? 'ru' : 'en';
-  const shell = options?.shell ?? 'posix';
 
-  const titlePart = options?.swarmTitle?.trim()
-    ? locale === 'ru'
-      ? ` для роя "${options.swarmTitle.trim()}"`
-      : ` for swarm "${options.swarmTitle.trim()}"`
+  const cleanTitle = options?.swarmTitle
+    ? truncateCodePointSafe(
+        options.swarmTitle.replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ').replace(/\s+/g, ' ').trim(),
+        140,
+      )
     : '';
-  const branchPart = options?.branch?.trim()
-    ? locale === 'ru'
-      ? ` (ветка ${options.branch.trim()})`
-      : ` (branch ${options.branch.trim()})`
+  const cleanBranch = options?.branch
+    ? truncateCodePointSafe(
+        options.branch.replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ').replace(/\s+/g, ' ').trim(),
+        120,
+      )
     : '';
 
-  const normalizedFiles = (options?.changedFiles ?? [])
-    .map((f) => normalizeForwardSlashes(f))
+  const titlePart = cleanTitle
+    ? locale === 'ru'
+      ? ` для роя "${cleanTitle}"`
+      : ` for swarm "${cleanTitle}"`
+    : '';
+  const branchPart = cleanBranch
+    ? locale === 'ru'
+      ? ` (ветка ${cleanBranch})`
+      : ` (branch ${cleanBranch})`
+    : '';
+
+  const allNormalizedFiles = (options?.changedFiles ?? [])
+    .map((f) => normalizeForwardSlashes(f).replace(/[\u0000-\u001F\u007F-\u009F]/g, '').trim())
     .filter((f) => f.length > 0)
-    .slice(0, 40);
-  const filesPart =
-    normalizedFiles.length > 0
-      ? locale === 'ru'
-        ? ` Изменённые файлы: ${normalizedFiles.join(', ')}.`
-        : ` Changed files: ${normalizedFiles.join(', ')}.`
-      : '';
+    .map((f) => truncateCodePointSafe(f, 160));
 
-  const extraPart = options?.extraInstructions?.trim()
-    ? ` ${options.extraInstructions.trim()}`
-    : '';
+  const cleanExtra = options?.extraInstructions ? sanitizeMultilineSpec(options.extraInstructions) : '';
 
-  const rawSpec =
-    locale === 'ru'
-      ? `Проведи независимое глубокое код-ревью в текущем рабочем дереве${titlePart}${branchPart}.${filesPart} Проверь корректность, безопасность (XSS, инъекции команд, песочницы), гонки, чистоту git-дерева, соответствие Orca API и покрытие тестами. Не делай разрушающих git-операций; выдай отчёт с приоритетами P0-P3 и точными ссылками file:line.${extraPart}`
-      : `Run an independent deep review of the integrated changes in the current worktree${titlePart}${branchPart}.${filesPart} Audit correctness, security (XSS, command injection, sandbox boundaries), concurrency races, git worktree cleanliness, Orca API compliance, and test coverage. Do not perform destructive git resets; report actionable P0-P3 findings with exact file:line citations.${extraPart}`;
+  const buildSpecText = (fileCount: number, extraText: string): string => {
+    const shownFiles = allNormalizedFiles.slice(0, fileCount);
+    const omittedCount = allNormalizedFiles.length - shownFiles.length;
+    let filesPart = '';
+    if (shownFiles.length > 0) {
+      const moreSuffix =
+        omittedCount > 0
+          ? locale === 'ru'
+            ? ` (+ещё ${omittedCount})`
+            : ` (+${omittedCount} more)`
+          : '';
+      filesPart =
+        locale === 'ru'
+          ? ` Изменённые файлы: ${shownFiles.join(', ')}${moreSuffix}.`
+          : ` Changed files: ${shownFiles.join(', ')}${moreSuffix}.`;
+    } else if (allNormalizedFiles.length > 0) {
+      filesPart =
+        locale === 'ru'
+          ? ` Изменено файлов: ${allNormalizedFiles.length}.`
+          : ` Changed files count: ${allNormalizedFiles.length}.`;
+    }
 
-  const spec = rawSpec.replace(/[\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const extraPart = extraText ? `\n${extraText}` : '';
+    const rawSpec =
+      locale === 'ru'
+        ? `Проведи независимое глубокое код-ревью в текущем рабочем дереве${titlePart}${branchPart}.${filesPart} Проверь корректность, безопасность (XSS, инъекции команд, песочницы), гонки, чистоту git-дерева, соответствие Orca API и покрытие тестами. Не делай разрушающих git-операций; выдай отчёт с приоритетами P0-P3 и точными ссылками file:line.${extraPart}`
+        : `Run an independent deep review of the integrated changes in the current worktree${titlePart}${branchPart}.${filesPart} Audit correctness, security (XSS, command injection, sandbox boundaries), concurrency races, git worktree cleanliness, Orca API compliance, and test coverage. Do not perform destructive git resets; report actionable P0-P3 findings with exact file:line citations.${extraPart}`;
 
-  const orcaCliArgs = [
+    return sanitizeMultilineSpec(rawSpec);
+  };
+
+  const makeOrcaArgs = (specText: string): string[] => [
     'orchestration',
     'worker-start',
     '--environment',
@@ -460,10 +532,74 @@ export function buildCodexReviewDispatch(options?: CodexReviewDispatchOptions): 
     '--effort',
     effort,
     '--spec',
-    spec,
+    specText,
   ];
 
-  const shellCommand = `orca ${orcaCliArgs.map((arg) => shellQuoteArg(arg, shell)).join(' ')}`;
+  const fitsLimit = (specText: string): boolean =>
+    buildCrossShellOrcaCommand(makeOrcaArgs(specText)).length <= MAX_CODEX_SHELL_COMMAND_CHARS;
+
+  const maxInitialFiles = Math.min(allNormalizedFiles.length, 40);
+  let chosenExtra = cleanExtra;
+  let chosenFileCount = maxInitialFiles;
+  let spec = buildSpecText(chosenFileCount, chosenExtra);
+
+  // 1. If over budget, shrink included changedFiles first via binary search
+  if (!fitsLimit(spec) && chosenFileCount > 0) {
+    let lo = 0;
+    let hi = chosenFileCount;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (fitsLimit(buildSpecText(mid, chosenExtra))) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    chosenFileCount = best;
+    spec = buildSpecText(chosenFileCount, chosenExtra);
+  }
+
+  // 2. If still over budget, trim extraInstructions on Unicode code-point boundaries
+  if (!fitsLimit(spec) && chosenExtra.length > 0) {
+    let lo = 0;
+    let hi = chosenExtra.length;
+    let bestExtra = '';
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const candidateExtra = mid === 0 ? '' : truncateCodePointSafe(chosenExtra, mid);
+      if (fitsLimit(buildSpecText(chosenFileCount, candidateExtra))) {
+        bestExtra = candidateExtra;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    chosenExtra = bestExtra;
+    spec = buildSpecText(chosenFileCount, chosenExtra);
+  }
+
+  // 3. Final safety fallback: binary-search truncate spec directly so shellCommand <= 3900 ALWAYS
+  if (!fitsLimit(spec)) {
+    let lo = 0;
+    let hi = spec.length;
+    let bestSpec = '';
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const candidateSpec = mid === 0 ? '' : truncateCodePointSafe(spec, mid);
+      if (fitsLimit(candidateSpec)) {
+        bestSpec = candidateSpec;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    spec = bestSpec;
+  }
+
+  const orcaCliArgs = makeOrcaArgs(spec);
+  const shellCommand = buildCrossShellOrcaCommand(orcaCliArgs);
 
   return {
     agent: 'codex',

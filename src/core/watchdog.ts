@@ -9,6 +9,7 @@ export type WatchdogNotificationKind =
   | 'stall'
   | 'narrator-attention'
   | 'unmerged-share'
+  | 'file-collision'
   | 'swarm-done';
 
 export interface WatchdogStatusBarState {
@@ -59,6 +60,8 @@ export interface WatchdogMemberFailureInput {
   code?: number | string | null;
   message?: string | null;
   summary?: string | null;
+  stepIndex?: number | null;
+  timestamp?: string | null;
 }
 
 export interface WatchdogMemberInput {
@@ -68,6 +71,10 @@ export interface WatchdogMemberInput {
   killed?: boolean;
   donePosted?: boolean;
   quotaExhausted?: boolean;
+  steps?: number | null;
+  stepCount?: number | null;
+  updatedAt?: number | null;
+  transcriptMtimeMs?: number | null;
   workspaceMode?: string | null;
   workspace_mode?: string | null;
   workspacePath?: string | null;
@@ -178,6 +185,8 @@ export interface SwarmWatchdogOptions {
   locale?: SupportedLocale;
   notificationsLevel?: NotificationsLevel;
   visibleWhenIdle?: boolean;
+  autoCommitSeen?: boolean;
+  notifyCollisions?: boolean;
   initialSeenKeys?: Iterable<string>;
 }
 
@@ -185,10 +194,19 @@ export interface WatchdogEvaluateOptions {
   locale?: SupportedLocale;
   notificationsLevel?: NotificationsLevel;
   visibleWhenIdle?: boolean;
+  autoCommitSeen?: boolean;
+  notifyCollisions?: boolean;
 }
+
+export const MAX_STATUS_BAR_TEXT_CHARS = 64;
+export const MAX_STATUS_BAR_TOOLTIP_CHARS = 256;
+export const MAX_NOTIFICATION_TITLE_CHARS = 120;
+export const MAX_NOTIFICATION_BODY_CHARS = 1000;
 
 const DEFAULT_STATUS_BAR_ID = 'agy-swarm-status';
 const DEFAULT_MAX_SEEN_KEYS = 500;
+const WM_SEQ_PREFIX = '__wm:seq:';
+const WM_TS_PREFIX = '__wm:ts:';
 const HIGH_SEVERITY_LEVELS = new Set([
   'high',
   'critical',
@@ -198,6 +216,53 @@ const HIGH_SEVERITY_LEVELS = new Set([
   'p0',
   'p1',
 ]);
+
+function clampText(raw: string, maxChars: number): string {
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (maxChars <= 0) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+  if (maxChars === 1) return '…';
+  let cut = maxChars - 1;
+  const lastCode = cleaned.charCodeAt(cut - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 1) {
+    cut -= 1;
+  }
+  return `${cleaned.slice(0, cut).trimEnd()}…`;
+}
+
+function parseSeqFromKey(key: string): { swarmId: string; seq: number } | null {
+  const match = /^[^:]+:(.+):seq[:-](\d+)$/.exec(key);
+  if (!match) return null;
+  const seq = Number.parseInt(match[2], 10);
+  if (!Number.isInteger(seq) || seq <= 0) return null;
+  const body = match[1];
+  const prefix = key.slice(0, key.indexOf(':'));
+  let swarmId = body;
+  if (prefix === 'quota' || prefix === 'narrator') {
+    const lastColon = body.lastIndexOf(':');
+    if (lastColon > 0) {
+      swarmId = body.slice(0, lastColon);
+    }
+  }
+  return swarmId ? { swarmId, seq } : null;
+}
+
+function parseTimestampFromKey(key: string): { swarmId: string; tsMs: number } | null {
+  const match = /^[^:]+:(.+):at:(\d+)$/.exec(key);
+  if (!match) return null;
+  const tsMs = Number.parseInt(match[2], 10);
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return null;
+  const body = match[1];
+  const prefix = key.slice(0, key.indexOf(':'));
+  let swarmId = body;
+  if (prefix === 'quota' || prefix === 'narrator') {
+    const lastColon = body.lastIndexOf(':');
+    if (lastColon > 0) {
+      swarmId = body.slice(0, lastColon);
+    }
+  }
+  return swarmId ? { swarmId, tsMs } : null;
+}
 
 function slugifyKeySegment(raw: string): string {
   const normalized = raw
@@ -272,13 +337,30 @@ function isAuxiliaryRole(member: WatchdogMemberInput): boolean {
   );
 }
 
+interface SeenKeyMeta {
+  swarmId: string;
+  seq?: number;
+  tsMs?: number;
+}
+
+interface QuotaEpisodeState {
+  active: boolean;
+  episode: number;
+}
+
 export class SwarmWatchdog {
   private readonly statusBarId: string;
   private readonly maxSeenKeys: number;
-  private readonly defaultLocale: SupportedLocale;
+  private defaultLocale: SupportedLocale;
   private readonly defaultNotificationsLevel: NotificationsLevel;
   private readonly defaultVisibleWhenIdle: boolean;
+  private readonly defaultAutoCommitSeen: boolean;
+  private readonly defaultNotifyCollisions: boolean;
   private seenKeys: Set<string>;
+  private readonly seenKeyMeta: Map<string, SeenKeyMeta>;
+  private readonly evictedSeqWatermark: Map<string, number>;
+  private readonly evictedTsWatermark: Map<string, number>;
+  private readonly memberQuotaEpisodes: Map<string, QuotaEpisodeState>;
 
   constructor(options?: SwarmWatchdogOptions) {
     this.statusBarId = options?.statusBarId?.trim() || DEFAULT_STATUS_BAR_ID;
@@ -286,72 +368,185 @@ export class SwarmWatchdog {
     this.defaultLocale = options?.locale === 'ru' ? 'ru' : 'en';
     this.defaultNotificationsLevel = options?.notificationsLevel ?? 'all';
     this.defaultVisibleWhenIdle = options?.visibleWhenIdle ?? true;
+    this.defaultAutoCommitSeen = options?.autoCommitSeen ?? true;
+    this.defaultNotifyCollisions = options?.notifyCollisions ?? true;
     this.seenKeys = new Set<string>();
+    this.seenKeyMeta = new Map<string, SeenKeyMeta>();
+    this.evictedSeqWatermark = new Map<string, number>();
+    this.evictedTsWatermark = new Map<string, number>();
+    this.memberQuotaEpisodes = new Map<string, QuotaEpisodeState>();
     if (options?.initialSeenKeys) {
       this.loadSeenKeys(options.initialSeenKeys);
     }
   }
 
-  /**
-   * Exports deduplication keys for persistence in `orca.storage`.
-   */
-  public exportSeenKeys(): string[] {
-    return Array.from(this.seenKeys);
+  public setLocale(locale: SupportedLocale): void {
+    this.defaultLocale = locale === 'ru' ? 'ru' : 'en';
   }
 
   /**
-   * Restores deduplication keys previously saved in `orca.storage`.
+   * Exports deduplication keys (plus any non-zero eviction watermarks) for persistence in `orca.storage`.
+   */
+  public exportSeenKeys(): string[] {
+    const out = Array.from(this.seenKeys);
+    for (const [swarmId, seq] of this.evictedSeqWatermark.entries()) {
+      if (seq > 0) {
+        out.push(`${WM_SEQ_PREFIX}${swarmId}:${seq}`);
+      }
+    }
+    for (const [swarmId, tsMs] of this.evictedTsWatermark.entries()) {
+      if (tsMs > 0) {
+        out.push(`${WM_TS_PREFIX}${swarmId}:${tsMs}`);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Restores deduplication keys and eviction watermarks previously saved in `orca.storage`.
    */
   public loadSeenKeys(keys: Iterable<string> | null | undefined): void {
     this.seenKeys.clear();
+    this.seenKeyMeta.clear();
+    this.evictedSeqWatermark.clear();
+    this.evictedTsWatermark.clear();
     if (!keys) {
       return;
     }
-    for (const key of keys) {
-      if (typeof key === 'string' && key.trim().length > 0) {
-        this.rememberKey(key.trim());
+    for (const rawKey of keys) {
+      if (typeof rawKey !== 'string') continue;
+      const key = rawKey.trim();
+      if (!key) continue;
+
+      if (key.startsWith(WM_SEQ_PREFIX)) {
+        const rest = key.slice(WM_SEQ_PREFIX.length);
+        const lastColon = rest.lastIndexOf(':');
+        if (lastColon > 0) {
+          const swarmId = rest.slice(0, lastColon);
+          const seq = Number.parseInt(rest.slice(lastColon + 1), 10);
+          if (swarmId && Number.isInteger(seq) && seq > 0) {
+            const prev = this.evictedSeqWatermark.get(swarmId) ?? 0;
+            if (seq > prev) this.evictedSeqWatermark.set(swarmId, seq);
+          }
+        }
+        continue;
+      }
+
+      if (key.startsWith(WM_TS_PREFIX)) {
+        const rest = key.slice(WM_TS_PREFIX.length);
+        const lastColon = rest.lastIndexOf(':');
+        if (lastColon > 0) {
+          const swarmId = rest.slice(0, lastColon);
+          const tsMs = Number.parseInt(rest.slice(lastColon + 1), 10);
+          if (swarmId && Number.isFinite(tsMs) && tsMs > 0) {
+            const prev = this.evictedTsWatermark.get(swarmId) ?? 0;
+            if (tsMs > prev) this.evictedTsWatermark.set(swarmId, tsMs);
+          }
+        }
+        continue;
+      }
+
+      this.rememberKey(key);
+    }
+  }
+
+  /**
+   * Acknowledges notifications after actual host delivery succeeds (`delivered: true`).
+   */
+  public markDelivered(
+    items: Iterable<string | Pick<WatchdogNotification, 'key' | 'swarmId' | 'seq'>>,
+  ): void {
+    for (const item of items) {
+      if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (trimmed) {
+          this.rememberKey(trimmed);
+        }
+      } else if (item && typeof item.key === 'string' && item.key.trim()) {
+        this.rememberKey(item.key.trim(), {
+          swarmId: item.swarmId,
+          seq: item.seq,
+        });
       }
     }
   }
 
+  public getSeqWatermark(swarmId: string): number {
+    return this.evictedSeqWatermark.get(swarmId) ?? 0;
+  }
+
   public resetSeenKeys(): void {
     this.seenKeys.clear();
+    this.seenKeyMeta.clear();
+    this.evictedSeqWatermark.clear();
+    this.evictedTsWatermark.clear();
+    this.memberQuotaEpisodes.clear();
   }
 
   public hasSeenKey(key: string): boolean {
-    return this.seenKeys.has(key);
+    if (this.seenKeys.has(key)) {
+      return true;
+    }
+    const parsedSeq = parseSeqFromKey(key);
+    if (parsedSeq) {
+      const wm = this.evictedSeqWatermark.get(parsedSeq.swarmId) ?? 0;
+      if (wm > 0 && parsedSeq.seq <= wm) {
+        return true;
+      }
+    }
+    const parsedTs = parseTimestampFromKey(key);
+    if (parsedTs) {
+      const wmTs = this.evictedTsWatermark.get(parsedTs.swarmId) ?? 0;
+      if (wmTs > 0 && parsedTs.tsMs <= wmTs) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
    * Evaluates a swarm snapshot + optional worktree audit into an Orca statusBar update
    * and deduplicated notifications across:
-   * 1. `429` / quota exhaustion
-   * 2. `[stall]`
+   * 1. `429` / quota exhaustion (active episode state)
+   * 2. `[stall]` (unresolved latest stall episode)
    * 3. Narrator high-severity `decision` / `failure`
    * 4. Unmerged `share` branch on a `[done]` worker
-   * 5. `[done]` whole-swarm completion
+   * 5. File collisions across worker worktrees (separate notification policy from statusBar)
+   * 6. `[done]` whole-swarm completion
    */
   public evaluate(
     snapshot: WatchdogSnapshotInput | null | undefined,
     worktreeAudit?: WatchdogWorktreeAuditInput | null,
     options?: WatchdogEvaluateOptions,
   ): WatchdogEvaluation {
-    const locale: SupportedLocale = options?.locale ?? this.defaultLocale;
+    const locale: SupportedLocale =
+      options?.locale === 'ru'
+        ? 'ru'
+        : options?.locale === 'en'
+          ? 'en'
+          : this.defaultLocale;
     const notificationsLevel: NotificationsLevel =
       options?.notificationsLevel ?? this.defaultNotificationsLevel;
     const visibleWhenIdle = options?.visibleWhenIdle ?? this.defaultVisibleWhenIdle;
+    const autoCommitSeen = options?.autoCommitSeen ?? this.defaultAutoCommitSeen;
+    const notifyCollisions = options?.notifyCollisions ?? this.defaultNotifyCollisions;
 
     if (!snapshot) {
       return {
         statusBar: {
           id: this.statusBarId,
-          text: locale === 'ru' ? 'Рой: ожидание' : 'Swarm: idle',
+          text: clampText(
+            locale === 'ru' ? 'Рой: ожидание' : 'Swarm: idle',
+            MAX_STATUS_BAR_TEXT_CHARS,
+          ),
           icon: 'activity',
           tone: 'neutral',
-          tooltip:
+          tooltip: clampText(
             locale === 'ru'
               ? 'AGY Swarm Bridge — нет активного роя'
               : 'Google Antigravity Swarm Bridge — no active swarm',
+            MAX_STATUS_BAR_TOOLTIP_CHARS,
+          ),
           visible: visibleWhenIdle,
         },
         notifications: [],
@@ -373,7 +568,8 @@ export class SwarmWatchdog {
       snapshot.summary?.title?.trim() ||
       'AGY Swarm';
     const members = snapshot.members ?? [];
-    const posts = snapshot.messages ?? snapshot.board ?? snapshot.posts ?? [];
+    const rawPosts = snapshot.messages ?? snapshot.board ?? snapshot.posts ?? [];
+    const posts = [...rawPosts].sort((a, b) => a.seq - b.seq);
     const systemAttention = [
       ...(snapshot.systemAttention ?? []),
       ...(snapshot.attention ?? []),
@@ -384,6 +580,7 @@ export class SwarmWatchdog {
     let killedCount = 0;
     const killedMemberNames = new Set<string>();
     const doneSenders = new Set<string>();
+    const memberByName = new Map<string, WatchdogMemberInput>();
 
     for (const post of posts) {
       const sender = (post.agent ?? post.author ?? post.from ?? '').trim();
@@ -393,6 +590,7 @@ export class SwarmWatchdog {
     }
 
     for (const member of members) {
+      memberByName.set(member.name, member);
       const isKilled = Boolean(member.killed) || member.status === 'killed';
       if (isKilled) {
         killedCount += 1;
@@ -407,10 +605,32 @@ export class SwarmWatchdog {
       }
     }
 
+    const narratorPhase = (
+      snapshot.narrator?.view?.phase ??
+      snapshot.narrator?.phase ??
+      snapshot.view?.phase ??
+      snapshot.narratorView?.phase ??
+      snapshot.overview?.view?.phase ??
+      snapshot.overview?.phase ??
+      ''
+    ).toLowerCase();
+    const snapshotPhase = (snapshot.phase ?? snapshot.status ?? '').toLowerCase();
+    const coordinatorPostedDone =
+      doneSenders.has('coordinator') || Boolean(snapshot.coordinatorDone);
+    const explicitComplete =
+      Boolean(snapshot.completed) ||
+      snapshotPhase === 'completed' ||
+      snapshotPhase === 'done' ||
+      narratorPhase === 'done' ||
+      narratorPhase === 'complete' ||
+      narratorPhase === 'completed';
+    const swarmExplicitlyDone = coordinatorPostedDone || explicitComplete;
+
     const candidates: WatchdogNotification[] = [];
 
-    // 1. Detect 429 / Quota & runtime member errors (ignoring already-killed members)
+    // 1. Detect active 429 / Quota & runtime member errors (latest episode state, ignoring killed)
     const quotaMembers = new Set<string>();
+    const liveQuotaMembersThisPass = new Set<string>();
     let runtimeErrorCount = 0;
 
     for (const member of members) {
@@ -435,21 +655,27 @@ export class SwarmWatchdog {
         isQuotaText(failureMsg)
       ) {
         quotaMembers.add(member.name);
+        liveQuotaMembersThisPass.add(member.name);
+        const episodeKey = this.nextMemberQuotaOccurrenceSegment(swarmId, member, failure);
         const modelLabel = member.appliedModel ?? member.model ?? 'default';
         candidates.push({
-          key: `quota:${swarmId}:${member.name}`,
+          key: `quota:${swarmId}:${member.name}:${episodeKey}`,
           kind: 'quota',
           severity: 'critical',
           swarmId,
           memberName: member.name,
-          title:
+          title: clampText(
             locale === 'ru'
               ? `AGY Swarm: исчерпана квота 429 (@${member.name})`
               : `AGY Swarm: 429 Quota Exhausted (@${member.name})`,
-          body:
+            MAX_NOTIFICATION_TITLE_CHARS,
+          ),
+          body: clampText(
             locale === 'ru'
               ? `Воркер @${member.name} (${modelLabel}) упёрся в лимит 429/квоту в "${title}". Переключите модель через swarm{action:"model"}.`
               : `Worker @${member.name} (${modelLabel}) hit 429 / quota exhaustion in "${title}". Switch its model via swarm{action:"model"}.`,
+            MAX_NOTIFICATION_BODY_CHARS,
+          ),
         });
       } else if (
         failureKind === 'error' ||
@@ -458,6 +684,16 @@ export class SwarmWatchdog {
         Boolean(member.lastError?.trim())
       ) {
         runtimeErrorCount += 1;
+      }
+    }
+
+    // Mark any previously active member quota episodes that have now recovered as inactive
+    const swarmPrefix = `${swarmId}\u0000`;
+    for (const [epKey, epState] of this.memberQuotaEpisodes.entries()) {
+      if (!epKey.startsWith(swarmPrefix)) continue;
+      const memberName = epKey.slice(swarmPrefix.length);
+      if (!liveQuotaMembersThisPass.has(memberName)) {
+        epState.active = false;
       }
     }
 
@@ -472,22 +708,32 @@ export class SwarmWatchdog {
         const memberKey = target || 'swarm';
         if (!quotaMembers.has(memberKey)) {
           quotaMembers.add(memberKey);
+          const occSegment =
+            item.seq !== undefined && item.seq !== null
+              ? `seq:${item.seq}`
+              : item.id?.trim()
+                ? slugifyKeySegment(item.id)
+                : slugifyKeySegment(msg || 'active');
+          const bodyText =
+            locale === 'ru'
+              ? target
+                ? `Обнаружен отказ по квоте 429 у @${target} в рое "${title}".`
+                : `Обнаружен отказ по квоте 429 в рое "${title}".`
+              : msg || `Detected 429 quota exhaustion in swarm "${title}".`;
           candidates.push({
-            key: `quota:${swarmId}:${memberKey}`,
+            key: `quota:${swarmId}:${memberKey}:${occSegment}`,
             kind: 'quota',
             severity: 'critical',
             swarmId,
             memberName: target || undefined,
             seq: item.seq ?? undefined,
-            title:
+            title: clampText(
               locale === 'ru'
                 ? `AGY Swarm: лимит квоты 429 (${target ? `@${target}` : title})`
                 : `AGY Swarm: 429 Quota Alert (${target ? `@${target}` : title})`,
-            body:
-              msg ||
-              (locale === 'ru'
-                ? `Обнаружен отказ по квоте 429 в рое "${title}".`
-                : `Detected 429 quota exhaustion in swarm "${title}".`),
+              MAX_NOTIFICATION_TITLE_CHARS,
+            ),
+            body: clampText(bodyText, MAX_NOTIFICATION_BODY_CHARS),
           });
         }
       } else if (kind === 'error' || kind === 'worker_error') {
@@ -495,91 +741,153 @@ export class SwarmWatchdog {
       }
     }
 
-    for (const post of posts) {
-      const sender = (post.agent ?? post.author ?? post.from ?? '').trim() || 'board';
-      if (sender !== 'board' && killedMemberNames.has(sender)) {
-        continue;
+    // Board [quota] posts: evaluate ONLY the latest quota post per sender, and skip if resolved!
+    if (!swarmExplicitlyDone) {
+      const latestQuotaPostBySender = new Map<string, WatchdogBoardPostInput>();
+      for (const post of posts) {
+        if (!isBoardQuotaPost(post)) continue;
+        const sender = (post.agent ?? post.author ?? post.from ?? '').trim() || 'board';
+        latestQuotaPostBySender.set(sender, post);
       }
-      if (isBoardQuotaPost(post)) {
-        if (!quotaMembers.has(sender)) {
-          quotaMembers.add(sender);
+
+      for (const [sender, quotaPost] of latestQuotaPostBySender.entries()) {
+        if (sender !== 'board' && killedMemberNames.has(sender)) {
+          continue;
+        }
+        if (quotaMembers.has(sender)) {
+          continue;
+        }
+        const memberState = sender !== 'board' ? memberByName.get(sender) : undefined;
+        // Resolved if member has resumed working without failure, posted [done], or posted later progress
+        const memberRecovered =
+          memberState !== undefined &&
+          (memberState.status === 'working' || Boolean(memberState.donePosted));
+        const hasLaterProgressBySender = posts.some((p) => {
+          if (p.seq <= quotaPost.seq) return false;
+          if (isBriefPost(p) || isBoardQuotaPost(p)) return false;
+          const pSender = (p.agent ?? p.author ?? p.from ?? '').trim();
+          return sender !== 'board' && pSender === sender;
+        });
+        if (memberRecovered || hasLaterProgressBySender) {
+          continue;
+        }
+
+        quotaMembers.add(sender);
+        candidates.push({
+          key: `quota:${swarmId}:${sender}:seq:${quotaPost.seq}`,
+          kind: 'quota',
+          severity: 'critical',
+          swarmId,
+          memberName: sender !== 'board' ? sender : undefined,
+          seq: quotaPost.seq,
+          title: clampText(
+            locale === 'ru'
+              ? `AGY Swarm: предупреждение о квоте 429 (#${quotaPost.seq})`
+              : `AGY Swarm: 429 Quota Warning (#${quotaPost.seq})`,
+            MAX_NOTIFICATION_TITLE_CHARS,
+          ),
+          body: clampText(
+            (quotaPost.text ?? '').trim() ||
+              (locale === 'ru'
+                ? `Воркер @${sender} сообщил о нехватке квоты (#${quotaPost.seq}) в "${title}".`
+                : `Worker @${sender} reported a quota warning (#${quotaPost.seq}) in "${title}".`),
+            MAX_NOTIFICATION_BODY_CHARS,
+          ),
+        });
+      }
+    }
+
+    // 2. Detect active [stall] (latest transition only; resolved historical [stall] posts do NOT re-assert)
+    let stallDetected = Boolean(snapshot.stalled);
+    let stallAdded = false;
+
+    if (!swarmExplicitlyDone) {
+      let latestStallPost: WatchdogBoardPostInput | null = null;
+      for (let i = posts.length - 1; i >= 0; i -= 1) {
+        if (isBoardStallPost(posts[i])) {
+          latestStallPost = posts[i];
+          break;
+        }
+      }
+
+      if (latestStallPost) {
+        const hasProgressAfterStall = posts.some((p) => {
+          if (p.seq <= latestStallPost!.seq) return false;
+          if (isBriefPost(p) || isBoardStallPost(p)) return false;
+          const pSender = (p.agent ?? p.author ?? p.from ?? '').trim().toLowerCase();
+          return pSender !== 'monitor';
+        });
+        if (!hasProgressAfterStall) {
+          stallDetected = true;
+          stallAdded = true;
           candidates.push({
-            key: `quota:${swarmId}:${sender}`,
-            kind: 'quota',
+            key: `stall:${swarmId}:seq:${latestStallPost.seq}`,
+            kind: 'stall',
             severity: 'critical',
             swarmId,
-            memberName: sender !== 'board' ? sender : undefined,
-            seq: post.seq,
-            title:
+            seq: latestStallPost.seq,
+            title: clampText(
               locale === 'ru'
-                ? `AGY Swarm: предупреждение о квоте 429 (#${post.seq})`
-                : `AGY Swarm: 429 Quota Warning (#${post.seq})`,
-            body: (post.text ?? '').slice(0, 240),
+                ? `AGY Swarm: рой завис [stall] (#${latestStallPost.seq})`
+                : `AGY Swarm: Stall Detected [stall] (#${latestStallPost.seq})`,
+              MAX_NOTIFICATION_TITLE_CHARS,
+            ),
+            body: clampText(
+              (latestStallPost.text ?? '').trim().slice(0, 240) ||
+                (locale === 'ru'
+                  ? `Монитор зафиксировал остановку прогресса в "${title}".`
+                  : `Monitor reported a swarm stall in "${title}".`),
+              MAX_NOTIFICATION_BODY_CHARS,
+            ),
           });
         }
       }
     }
 
-    // 2. Detect [stall]
-    let stallDetected = Boolean(snapshot.stalled);
-    let stallAdded = false;
-
-    for (const post of posts) {
-      if (isBoardStallPost(post)) {
-        stallDetected = true;
-        stallAdded = true;
-        candidates.push({
-          key: `stall:${swarmId}:seq:${post.seq}`,
-          kind: 'stall',
-          severity: 'critical',
-          swarmId,
-          seq: post.seq,
-          title:
-            locale === 'ru'
-              ? `AGY Swarm: рой завис [stall] (#${post.seq})`
-              : `AGY Swarm: Stall Detected [stall] (#${post.seq})`,
-          body:
-            (post.text ?? '').trim().slice(0, 240) ||
-            (locale === 'ru'
-              ? `Монитор зафиксировал остановку прогресса в "${title}".`
-              : `Monitor reported a swarm stall in "${title}".`),
-        });
-      }
-    }
-
     for (const item of systemAttention) {
       const kind = (item.kind ?? item.type ?? item.category ?? '').toLowerCase();
+      const target = (item.memberName ?? item.member ?? item.target ?? '').trim();
+      if (target && killedMemberNames.has(target)) {
+        continue;
+      }
       if (kind === 'stall' || kind === 'stuck') {
         stallDetected = true;
         if (!stallAdded) {
           const slug =
-            item.id ??
-            (item.seq !== undefined && item.seq !== null
+            item.seq !== undefined && item.seq !== null
               ? `seq:${item.seq}`
-              : slugifyKeySegment(
-                  item.target ??
-                    item.memberName ??
-                    item.summary ??
-                    item.detail ??
-                    item.message ??
-                    'active',
-                ));
+              : item.id?.trim()
+                ? slugifyKeySegment(item.id)
+                : slugifyKeySegment(
+                    item.target ??
+                      item.memberName ??
+                      item.summary ??
+                      item.detail ??
+                      item.message ??
+                      'active',
+                  );
+          const fallbackBody =
+            locale === 'ru'
+              ? `Все воркеры ожидают без активного прогресса в "${title}".`
+              : `Workers are parked with no active progress in "${title}".`;
+          const rawItemBody = (item.summary ?? item.detail ?? item.message ?? item.text ?? '').trim();
           candidates.push({
             key: `stall:${swarmId}:${slug}`,
             kind: 'stall',
             severity: 'critical',
             swarmId,
-            memberName: (item.memberName ?? item.member ?? item.target) ?? undefined,
+            memberName: target || undefined,
             seq: item.seq ?? undefined,
-            title:
+            title: clampText(
               locale === 'ru'
                 ? `AGY Swarm: обнаружен простой [stall] (${title})`
                 : `AGY Swarm: Swarm Stall Detected (${title})`,
-            body:
-              (item.summary ?? item.detail ?? item.message ?? item.text ?? '').trim() ||
-              (locale === 'ru'
-                ? `Все воркеры ожидают без активного прогресса в "${title}".`
-                : `Workers are parked with no active progress in "${title}".`),
+              MAX_NOTIFICATION_TITLE_CHARS,
+            ),
+            body: clampText(
+              locale === 'ru' ? fallbackBody : rawItemBody || fallbackBody,
+              MAX_NOTIFICATION_BODY_CHARS,
+            ),
           });
           stallAdded = true;
         }
@@ -592,14 +900,18 @@ export class SwarmWatchdog {
         kind: 'stall',
         severity: 'critical',
         swarmId,
-        title:
+        title: clampText(
           locale === 'ru'
             ? `AGY Swarm: обнаружен простой [stall] (${title})`
             : `AGY Swarm: Swarm Stall Detected (${title})`,
-        body:
+          MAX_NOTIFICATION_TITLE_CHARS,
+        ),
+        body: clampText(
           locale === 'ru'
             ? `Рой "${title}" остановился и ожидает вмешательства.`
             : `Swarm "${title}" appears stalled and needs a nudge.`,
+          MAX_NOTIFICATION_BODY_CHARS,
+        ),
       });
     }
 
@@ -661,7 +973,7 @@ export class SwarmWatchdog {
         swarmId,
         memberName: (att.memberName ?? att.member ?? att.target) ?? undefined,
         seq: att.seq ?? undefined,
-        title:
+        title: clampText(
           rawKind === 'decision'
             ? locale === 'ru'
               ? `AGY Swarm: требуется решение (${title})`
@@ -669,11 +981,15 @@ export class SwarmWatchdog {
             : locale === 'ru'
               ? `AGY Swarm: критический сбой Narrator (${title})`
               : `AGY Swarm: High-Severity Failure Reported (${title})`,
-        body:
+          MAX_NOTIFICATION_TITLE_CHARS,
+        ),
+        body: clampText(
           headlineText ||
-          (locale === 'ru'
-            ? `Narrator отметил критический элемент (${rawKind}) в "${title}".`
-            : `Narrator flagged a high-severity ${rawKind} in "${title}".`),
+            (locale === 'ru'
+              ? `Narrator отметил критический элемент (${rawKind}) в "${title}".`
+              : `Narrator flagged a high-severity ${rawKind} in "${title}".`),
+          MAX_NOTIFICATION_BODY_CHARS,
+        ),
       });
     }
 
@@ -757,30 +1073,62 @@ export class SwarmWatchdog {
           severity: 'critical',
           swarmId,
           memberName: member.name,
-          title:
+          title: clampText(
             locale === 'ru'
               ? `AGY Swarm: невлитая share-ветка у @${member.name}`
               : `AGY Swarm: Unmerged share Branch (@${member.name})`,
-          body:
+            MAX_NOTIFICATION_TITLE_CHARS,
+          ),
+          body: clampText(
             locale === 'ru'
               ? `Воркер @${member.name}${branchInfo} опубликовал [done], но его ветка ещё не влита. Слейте изменения до swarm kill!`
               : `Worker @${member.name}${branchInfo} posted [done] with unmerged changes. Merge or cherry-pick before swarm kill!`,
+            MAX_NOTIFICATION_BODY_CHARS,
+          ),
         });
       }
     }
 
-    // 5. Detect `[done]` whole-swarm completion
-    const narratorPhase = (
-      snapshot.narrator?.view?.phase ??
-      snapshot.narrator?.phase ??
-      snapshot.view?.phase ??
-      snapshot.narratorView?.phase ??
-      snapshot.overview?.view?.phase ??
-      snapshot.overview?.phase ??
-      ''
-    ).toLowerCase();
-    const snapshotPhase = (snapshot.phase ?? snapshot.status ?? '').toLowerCase();
+    // 5. Evaluate file-collision notification policy separately from status bar
+    const collisions = effectiveAudit?.collisions ?? [];
+    if (notifyCollisions && collisions.length > 0) {
+      const seenCollisionKeysInPass = new Set<string>();
+      for (const col of collisions) {
+        const cleanPath = (col.filePath ?? '').trim();
+        if (!cleanPath) continue;
+        const sortedMembers = [...(col.members ?? [])]
+          .map((m) => m.trim())
+          .filter(Boolean)
+          .sort((a, b) => a.localeCompare(b));
+        const collisionKey = `collision:${swarmId}:${slugifyKeySegment(cleanPath)}:${sortedMembers.map(slugifyKeySegment).join(',') || 'workers'}`;
+        if (seenCollisionKeysInPass.has(collisionKey)) {
+          continue;
+        }
+        seenCollisionKeysInPass.add(collisionKey);
+        const memberList = sortedMembers.map((m) => `@${m}`).join(', ');
+        candidates.push({
+          key: collisionKey,
+          kind: 'file-collision',
+          severity: 'critical',
+          swarmId,
+          memberName: sortedMembers[0],
+          title: clampText(
+            locale === 'ru'
+              ? `AGY Swarm: коллизия файла (${cleanPath})`
+              : `AGY Swarm: File Collision (${cleanPath})`,
+            MAX_NOTIFICATION_TITLE_CHARS,
+          ),
+          body: clampText(
+            locale === 'ru'
+              ? `Файл ${cleanPath} изменён одновременно воркерами ${memberList || 'роя'} в "${title}". Проверьте дифф перед слиянием.`
+              : `File ${cleanPath} was modified concurrently by ${memberList || 'multiple workers'} in "${title}". Inspect diff before merging.`,
+            MAX_NOTIFICATION_BODY_CHARS,
+          ),
+        });
+      }
+    }
 
+    // 6. Detect `[done]` whole-swarm completion
     const taskWorkers = members.filter((m) => !isAuxiliaryRole(m));
     const hasCompletedTaskWorker = taskWorkers.some(
       (m) => Boolean(m.donePosted) || doneSenders.has(m.name),
@@ -796,16 +1144,6 @@ export class SwarmWatchdog {
           Boolean(m.killed) ||
           m.status === 'killed',
       );
-
-    const coordinatorPostedDone =
-      doneSenders.has('coordinator') || Boolean(snapshot.coordinatorDone);
-    const explicitComplete =
-      Boolean(snapshot.completed) ||
-      snapshotPhase === 'completed' ||
-      snapshotPhase === 'done' ||
-      narratorPhase === 'done' ||
-      narratorPhase === 'complete' ||
-      narratorPhase === 'completed';
 
     const hasCriticalBlocker =
       quotaMembers.size > 0 ||
@@ -824,34 +1162,43 @@ export class SwarmWatchdog {
         kind: 'swarm-done',
         severity: 'info',
         swarmId,
-        title:
+        title: clampText(
           locale === 'ru'
             ? `AGY Swarm: рой завершил работу [done]`
             : `AGY Swarm: Swarm Completed [done]`,
-        body:
+          MAX_NOTIFICATION_TITLE_CHARS,
+        ),
+        body: clampText(
           locale === 'ru'
             ? `Рой "${title}" завершил выполнение всех задач.`
             : `Swarm "${title}" has completed all assigned tasks.`,
+          MAX_NOTIFICATION_BODY_CHARS,
+        ),
       });
     }
 
-    // Filter & deduplicate notifications
+    // Filter & deduplicate notifications (respecting eviction watermarks and autoCommitSeen)
     const emittedNotifications: WatchdogNotification[] = [];
     if (notificationsLevel !== 'off') {
       for (const candidate of candidates) {
         if (notificationsLevel === 'critical' && candidate.severity !== 'critical') {
           continue;
         }
-        if (this.seenKeys.has(candidate.key)) {
+        if (this.isCandidateSeen(candidate)) {
           continue;
         }
-        this.rememberKey(candidate.key);
+        if (autoCommitSeen) {
+          this.rememberKey(candidate.key, {
+            swarmId: candidate.swarmId,
+            seq: candidate.seq,
+          });
+        }
         emittedNotifications.push(candidate);
       }
     }
 
     // Compute Status Bar state (`neutral` | `accent` | `warning` | `danger` | `success`)
-    const collisionCount = effectiveAudit?.collisions?.length ?? 0;
+    const collisionCount = collisions.length;
     const statusBar = this.computeStatusBar({
       locale,
       title,
@@ -874,17 +1221,124 @@ export class SwarmWatchdog {
     };
   }
 
-  private rememberKey(key: string): void {
+  private nextMemberQuotaOccurrenceSegment(
+    swarmId: string,
+    member: WatchdogMemberInput,
+    failure: WatchdogMemberFailureInput | string | null | undefined,
+  ): string {
+    const epKey = `${swarmId}\u0000${member.name}`;
+    let epState = this.memberQuotaEpisodes.get(epKey);
+    if (!epState) {
+      epState = { active: true, episode: 1 };
+      this.memberQuotaEpisodes.set(epKey, epState);
+    } else if (!epState.active) {
+      epState.active = true;
+      epState.episode += 1;
+    }
+
+    if (
+      typeof failure === 'object' &&
+      failure !== null &&
+      typeof failure.stepIndex === 'number' &&
+      Number.isInteger(failure.stepIndex) &&
+      failure.stepIndex >= 0
+    ) {
+      return `step:${failure.stepIndex}`;
+    }
+
+    if (
+      typeof failure === 'object' &&
+      failure !== null &&
+      typeof failure.timestamp === 'string' &&
+      failure.timestamp.trim()
+    ) {
+      const parsedMs = Date.parse(failure.timestamp);
+      if (Number.isFinite(parsedMs) && parsedMs > 0) {
+        return `at:${Math.floor(parsedMs)}`;
+      }
+      return `ts:${slugifyKeySegment(failure.timestamp)}`;
+    }
+
+    const steps = member.stepCount ?? member.steps;
+    if (typeof steps === 'number' && Number.isInteger(steps) && steps > 0) {
+      return `steps:${steps}`;
+    }
+
+    const updatedAt = member.updatedAt ?? member.transcriptMtimeMs;
+    if (typeof updatedAt === 'number' && Number.isFinite(updatedAt) && updatedAt > 0) {
+      return `at:${Math.floor(updatedAt)}`;
+    }
+
+    return `ep:${epState.episode}`;
+  }
+
+  private isCandidateSeen(candidate: WatchdogNotification): boolean {
+    if (this.seenKeys.has(candidate.key)) {
+      return true;
+    }
+    const seq = candidate.seq ?? parseSeqFromKey(candidate.key)?.seq;
+    if (seq !== undefined && seq > 0) {
+      const wm = this.evictedSeqWatermark.get(candidate.swarmId) ?? 0;
+      if (wm > 0 && seq <= wm) {
+        return true;
+      }
+    }
+    const parsedTs = parseTimestampFromKey(candidate.key);
+    if (parsedTs) {
+      const wmTs = this.evictedTsWatermark.get(candidate.swarmId) ?? 0;
+      if (wmTs > 0 && parsedTs.tsMs <= wmTs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private rememberKey(key: string, meta?: SeenKeyMeta): void {
     if (this.seenKeys.has(key)) {
       this.seenKeys.delete(key);
     }
     this.seenKeys.add(key);
+
+    const inferredSeq = parseSeqFromKey(key);
+    const inferredTs = parseTimestampFromKey(key);
+    const resolvedSwarmId = meta?.swarmId ?? inferredSeq?.swarmId ?? inferredTs?.swarmId;
+    const resolvedSeq = meta?.seq ?? inferredSeq?.seq;
+    const resolvedTs = meta?.tsMs ?? inferredTs?.tsMs;
+
+    if (resolvedSwarmId && (resolvedSeq !== undefined || resolvedTs !== undefined)) {
+      this.seenKeyMeta.set(key, {
+        swarmId: resolvedSwarmId,
+        seq: resolvedSeq,
+        tsMs: resolvedTs,
+      });
+    }
+
     while (this.seenKeys.size > this.maxSeenKeys) {
       const oldest = this.seenKeys.values().next().value;
       if (oldest === undefined) {
         break;
       }
       this.seenKeys.delete(oldest);
+      const evictedMeta = this.seenKeyMeta.get(oldest);
+      this.seenKeyMeta.delete(oldest);
+
+      const evictedSeq = evictedMeta?.seq ?? parseSeqFromKey(oldest)?.seq;
+      const evictedSwarm = evictedMeta?.swarmId ?? parseSeqFromKey(oldest)?.swarmId;
+      if (evictedSwarm && evictedSeq !== undefined && evictedSeq > 0) {
+        const prev = this.evictedSeqWatermark.get(evictedSwarm) ?? 0;
+        if (evictedSeq > prev) {
+          this.evictedSeqWatermark.set(evictedSwarm, evictedSeq);
+        }
+      }
+
+      const evictedTs = evictedMeta?.tsMs ?? parseTimestampFromKey(oldest)?.tsMs;
+      const evictedTsSwarm = evictedMeta?.swarmId ?? parseTimestampFromKey(oldest)?.swarmId;
+      if (evictedTsSwarm && evictedTs !== undefined && evictedTs > 0) {
+        const prevTs = this.evictedTsWatermark.get(evictedTsSwarm) ?? 0;
+        if (evictedTs > prevTs) {
+          this.evictedTsWatermark.set(evictedTsSwarm, evictedTs);
+        }
+      }
     }
   }
 
@@ -923,6 +1377,9 @@ export class SwarmWatchdog {
       locale === 'ru'
         ? `${workingCount} в работе · ${waitingCount} ждут · ${killedCount} заверш.`
         : `${workingCount} working · ${waitingCount} waiting · ${killedCount} killed`;
+    const maxTitleForTooltip = Math.max(16, MAX_STATUS_BAR_TOOLTIP_CHARS - countsSuffix.length - 3);
+    const boundedTitle = clampText(title, maxTitleForTooltip);
+    const tooltip = clampText(`${boundedTitle} — ${countsSuffix}`, MAX_STATUS_BAR_TOOLTIP_CHARS);
 
     if (quotaCount > 0 || runtimeErrorCount > 0 || highSeverityNarratorFailureCount > 0) {
       const text =
@@ -936,10 +1393,10 @@ export class SwarmWatchdog {
 
       return {
         id: this.statusBarId,
-        text,
+        text: clampText(text, MAX_STATUS_BAR_TEXT_CHARS),
         icon: 'error',
         tone: 'danger',
-        tooltip: `${title} — ${countsSuffix}`,
+        tooltip,
         visible: true,
       };
     }
@@ -969,10 +1426,10 @@ export class SwarmWatchdog {
 
       return {
         id: this.statusBarId,
-        text,
+        text: clampText(text, MAX_STATUS_BAR_TEXT_CHARS),
         icon: 'warning',
         tone: 'warning',
-        tooltip: `${title} — ${countsSuffix}`,
+        tooltip,
         visible: true,
       };
     }
@@ -980,10 +1437,13 @@ export class SwarmWatchdog {
     if (swarmCompleted) {
       return {
         id: this.statusBarId,
-        text: locale === 'ru' ? 'Рой: готово [done]' : 'Swarm: done',
+        text: clampText(
+          locale === 'ru' ? 'Рой: готово [done]' : 'Swarm: done',
+          MAX_STATUS_BAR_TEXT_CHARS,
+        ),
         icon: 'check',
         tone: 'success',
-        tooltip: `${title} — ${countsSuffix}`,
+        tooltip,
         visible: true,
       };
     }
@@ -991,20 +1451,22 @@ export class SwarmWatchdog {
     if (workingCount > 0) {
       return {
         id: this.statusBarId,
-        text:
+        text: clampText(
           locale === 'ru'
             ? `Рой: ${workingCount} актив. · ${waitingCount} ждут`
             : `Swarm: ${workingCount} working · ${waitingCount} waiting`,
+          MAX_STATUS_BAR_TEXT_CHARS,
+        ),
         icon: 'activity',
         tone: 'accent',
-        tooltip: `${title} — ${countsSuffix}`,
+        tooltip,
         visible: true,
       };
     }
 
     return {
       id: this.statusBarId,
-      text:
+      text: clampText(
         waitingCount > 0
           ? locale === 'ru'
             ? `Рой: ${waitingCount} ждут`
@@ -1012,9 +1474,11 @@ export class SwarmWatchdog {
           : locale === 'ru'
             ? 'Рой: ожидание'
             : 'Swarm: idle',
+        MAX_STATUS_BAR_TEXT_CHARS,
+      ),
       icon: 'activity',
       tone: 'neutral',
-      tooltip: `${title} — ${countsSuffix}`,
+      tooltip,
       visible: true,
     };
   }

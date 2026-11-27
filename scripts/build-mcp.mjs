@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency standalone build script for dist/mcp-server.mjs.
- * Uses Node's built-in module.stripTypeScriptTypes (Node >= 22.6) when available,
- * with automatic fallback to local `typescript` (if installed) or a built-in
- * Node >= 22 / erasable-TS stripper so `node scripts/build-mcp.mjs` succeeds across
- * Node 18, 20, 22, and 24.
+ * Uses Node's built-in module.stripTypeScriptTypes (Node >= 22.13) when available,
+ * with automatic fallback to local `typescript` (if installed) or a sidecar
+ * Node >= 22.13 binary so `node scripts/build-mcp.mjs` succeeds reliably.
  */
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -54,8 +53,8 @@ async function stripWithTypeScriptPackage(source) {
 }
 
 /**
- * Fallback 2: locate a Node >= 22 binary on PATH (or standard install paths)
- * that supports `module.stripTypeScriptTypes`, when invoked from Node 18/20.
+ * Fallback 2: locate a Node >= 22.13 binary on PATH (or standard install paths)
+ * that supports `module.stripTypeScriptTypes`, when invoked from older Node versions.
  */
 function stripWithSidecarNode22(sourcePath) {
   const candidates = [];
@@ -138,7 +137,7 @@ async function build() {
 
   if (stripped === null) {
     throw new Error(
-      `Unable to strip TypeScript types on Node ${process.version}. Requires Node >= 22.6 (module.stripTypeScriptTypes) or the 'typescript' package.`
+      `Unable to strip TypeScript types on Node ${process.version}. Requires Node >= 22.13 (module.stripTypeScriptTypes) or the 'typescript' package.`
     );
   }
 

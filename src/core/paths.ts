@@ -164,13 +164,102 @@ export function pathsMatchOrContained(workspacePath: string, candidatePath: stri
 }
 
 /**
- * Validates that a conversation ID is a safe single path segment (prevents path traversal).
+ * Validates that a conversation ID is a safe single path segment (prevents path traversal,
+ * Windows drive/ADS colons, and control characters).
  */
 export function isSafeConversationId(id: string): boolean {
   if (!id || typeof id !== 'string') return false;
+  if (id.trim() !== id) return false;
   if (id === '.' || id === '..') return false;
-  if (id.includes('/') || id.includes('\\') || id.includes('\0')) return false;
+  if (id.includes('/') || id.includes('\\') || id.includes('\0') || id.includes(':')) return false;
+  if (/[\u0000-\u001F\u007F-\u009F]/.test(id)) return false;
   return true;
+}
+
+/**
+ * Returns true if `candidatePath` is equal to `rootDir` or strictly inside `rootDir`
+ * along a directory boundary (case-insensitive on Windows-style paths).
+ */
+export function isPathContainedInRoot(rootDir: string, candidatePath: string): boolean {
+  const normRoot = normalizeFsPath(rootDir);
+  const normCandidate = normalizeFsPath(candidatePath);
+  if (!normRoot || !normCandidate) return false;
+
+  const winRoot = isWindowsStylePath(normRoot);
+  const winCandidate = isWindowsStylePath(normCandidate);
+  if (winRoot !== winCandidate) return false;
+
+  const rootKey = toCompareKey(normRoot);
+  const candidateKey = toCompareKey(normCandidate);
+  if (candidateKey === rootKey) return true;
+
+  const prefix = rootKey.endsWith('/') ? rootKey : `${rootKey}/`;
+  return candidateKey.startsWith(prefix);
+}
+
+/**
+ * Resolves `fs.realpath` for both `rootDir` and `targetPath` and returns the canonical
+ * `realTarget` ONLY if it stays contained within `realRoot` (blocking symlink/junction escapes).
+ */
+export async function resolveContainedRealPath(
+  rootDir: string,
+  targetPath: string,
+): Promise<string | null> {
+  try {
+    const [realRoot, realTarget] = await Promise.all([
+      fs.realpath(rootDir),
+      fs.realpath(targetPath),
+    ]);
+    return isPathContainedInRoot(realRoot, realTarget) ? realTarget : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validates `convId` and relative `subSegments`, resolves symlinks/junctions via `fs.realpath`,
+ * and guarantees both `<brainDir>/<convId>` and the target child remain strictly contained
+ * inside `realpath(brainDir)` (and the child stays inside `realpath(convDir)`).
+ */
+export async function resolveSafeConversationChildPath(
+  brainDir: string,
+  convId: string,
+  ...subSegments: string[]
+): Promise<string | null> {
+  if (!isSafeConversationId(convId)) return null;
+  for (const seg of subSegments) {
+    if (!isSafeConversationId(seg)) return null;
+  }
+
+  let realBrain: string;
+  let realConvDir: string;
+  try {
+    realBrain = await fs.realpath(brainDir);
+    realConvDir = await fs.realpath(path.join(brainDir, convId));
+  } catch {
+    return null;
+  }
+
+  if (!isPathContainedInRoot(realBrain, realConvDir)) {
+    return null;
+  }
+
+  if (subSegments.length === 0) {
+    return realConvDir;
+  }
+
+  try {
+    const realTarget = await fs.realpath(path.join(realConvDir, ...subSegments));
+    if (
+      !isPathContainedInRoot(realConvDir, realTarget) ||
+      !isPathContainedInRoot(realBrain, realTarget)
+    ) {
+      return null;
+    }
+    return realTarget;
+  } catch {
+    return null;
+  }
 }
 
 async function isDirectory(dirPath: string): Promise<boolean> {
