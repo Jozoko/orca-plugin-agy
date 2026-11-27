@@ -28,7 +28,7 @@
 ## Требования
 
 - **Orca** `>= 1.4.276`
-- **Node.js** `>= 22`
+- **Node.js** `>= 22.13.0`
 - **Google Antigravity CLI (`agy`)** для запуска сессий `/swarm`
 
 ## Установка
@@ -36,7 +36,7 @@
 ### Из Git-репозитория
 ```bash
 orca plugin install https://github.com/Jozoko/orca-plugin-agy
-orca plugin enable agy-swarm --approve
+orca plugin enable Jozoko.agy-swarm --approve # для локальной установки используйте `local.agy-swarm`
 ```
 
 ### Локальная разработка
@@ -72,7 +72,7 @@ orca plugin dev load .
 
 ## MCP-сервер (`agy_swarm_bridge`) и режим `--cli`
 
-Orca автоматически подключает MCP-сервер `agy_swarm_bridge` (`node dist/mcp-server.mjs`) с 5 инструментами:
+Orca автоматически подключает MCP-сервер `agy_swarm_bridge` через безопасный к чужому `cwd` загрузчик (автоматически синхронизируется в `~/.gemini/agy-swarm-bridge/mcp-server.mjs` при активации плагина, с резервным поиском в каталогах плагинов Orca и без обращений к `process.cwd()`) с 5 инструментами:
 
 - `swarm_list` — поиск активных и исторических роёв AGY в `~/.gemini/*/brain/`.
 - `swarm_snapshot` — компактный (`<= 16 КБ`) снимок состава роя, хвоста доски, каналов, упоминаний и предупреждений.
@@ -99,7 +99,7 @@ node dist/mcp-server.mjs --cli audit --workspace . --json
 
 ## Запрашиваемые разрешения
 
-`workspace:read`, `workspace:write`, `workspace:create`, `agent:read`, `agent:launch`, `terminal:send`, `terminal:read`, `notifications:show`, `storage:own`, `settings:own`.
+`workspace:read`, `workspace:write`, `workspace:create`, `agent:read`, `agent:launch`, `terminal:send`, `notifications:show`, `storage:own`, `settings:own`.
 
 ## Проверка и тестирование
 

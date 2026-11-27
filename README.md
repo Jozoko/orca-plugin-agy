@@ -28,7 +28,7 @@
 ## Requirements
 
 - **Orca** `>= 1.4.276`
-- **Node.js** `>= 22`
+- **Node.js** `>= 22.13.0`
 - **Google Antigravity CLI (`agy`)** for running `/swarm` sessions
 
 ## Installation
@@ -36,7 +36,7 @@
 ### From Git Repository
 ```bash
 orca plugin install https://github.com/Jozoko/orca-plugin-agy
-orca plugin enable agy-swarm --approve
+orca plugin enable Jozoko.agy-swarm --approve # use `local.agy-swarm` when installed from a local path
 ```
 
 ### Local Development
@@ -72,7 +72,7 @@ orca plugin dev load .
 
 ## MCP Server (`agy_swarm_bridge`) & CLI Mode
 
-Orca automatically exposes the `agy_swarm_bridge` MCP server (`node dist/mcp-server.mjs`) with 5 tools:
+Orca automatically exposes the `agy_swarm_bridge` MCP server via a foreign-cwd-safe bootstrap (auto-provisioned to `~/.gemini/agy-swarm-bridge/mcp-server.mjs` on activation, with installed Orca plugin fallback and zero `process.cwd()` lookups) with 5 tools:
 
 - `swarm_list` — Discover active and historical AGY swarms across `~/.gemini/*/brain/`.
 - `swarm_snapshot` — Compact (`<= 16 KB`) roster, board tail, channels, mentions, and attention summary.
@@ -99,7 +99,7 @@ node dist/mcp-server.mjs --cli audit --workspace . --json
 
 ## Declared Capabilities
 
-`workspace:read`, `workspace:write`, `workspace:create`, `agent:read`, `agent:launch`, `terminal:send`, `terminal:read`, `notifications:show`, `storage:own`, `settings:own`.
+`workspace:read`, `workspace:write`, `workspace:create`, `agent:read`, `agent:launch`, `terminal:send`, `notifications:show`, `storage:own`, `settings:own`.
 
 ## Verification & Testing
 
